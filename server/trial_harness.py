@@ -33,9 +33,9 @@ import threading
 
 PLUGIN = "hagency_verdict_plugin"
 RANK = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
-TEST_PHASES = frozenset({"setup", "call", "teardown"})
+TEST_PHASES = ("setup", "call", "teardown")    # each once, in this order (pytest skips the call if setup fails)
 COLLECTED = "collected"          # trial_harness_plugin.COLLECTED
-PHASES = TEST_PHASES | {"collect", "guard", "session", COLLECTED}
+PHASES = frozenset(TEST_PHASES) | {"collect", "guard", "session", COLLECTED}
 GUARD_ID, SESSION_ID = "<guard>", "<session>"    # trial_harness_plugin.GUARD / SESSION (it can't import us)
 PR_SET_DUMPABLE = 4
 LINGER_S = 5                     # after the child ends, how long its pipe may stay open
@@ -62,10 +62,12 @@ def undumpable() -> bool:
 class Collector:
     """Reads the child's result pipe ("token, nodeid, phase, outcome" lines from trial_harness_plugin.py): lines with
     the token, a known phase and a known outcome count, anything else is `bad`. A test counts as passed only once its
-    setup, call and teardown all passed. Control lines must come in order (GPT review round 2): the guard first and
-    once, the collected ids before any test ran, one session end and nothing after it; anything else is `bad`."""
+    setup, call and teardown all passed, each once and in that order (GPT review round 3). Control lines must come in
+    order (GPT review round 2): the guard first and once, the collected ids before any test ran, one session end and
+    nothing after it; anything else is `bad`. The token is compared as bytes and a line that isn't UTF-8 is `bad`
+    (round 3: a str compare raised on a non-ASCII token and killed the reader)."""
     def __init__(self, fd: int, token: str, max_results: int) -> None:
-        self.fd, self.token, self.max = fd, token, max_results
+        self.fd, self.token, self.max = fd, token.encode(), max_results
         self.results, self.phases, self.bad, self.overflow = {}, {}, 0, False
         self.inner_guarded, self.session, self.collected, self.seen = None, None, set(), 0
 
@@ -90,29 +92,59 @@ class Collector:
             return False
         return True
 
+    def fields(self, line: bytes) -> list | None:
+        """The line's nodeid, phase and outcome; None unless it carries the token and is well formed."""
+        raw = line.split(b"\t")
+        if len(raw) != 4 or not hmac.compare_digest(raw[0], self.token):
+            return None
+        try:
+            parts = [part.decode("utf-8") for part in raw[1:]]
+        except UnicodeDecodeError:                       # the plugin writes UTF-8: anything else is forged
+            return None
+        return parts if parts[0] and parts[1] in PHASES and parts[2] in RANK else None
+
+    def in_order(self, node: str, phase: str) -> bool:
+        """Records a test phase; False for a duplicate or one out of order (collect errors aren't ordered)."""
+        if phase not in TEST_PHASES:
+            return True
+        done = self.phases.setdefault(node, [])
+        if done and TEST_PHASES.index(phase) <= TEST_PHASES.index(done[-1]):
+            return False
+        done.append(phase)
+        return True
+
     def take(self, line: bytes) -> None:
-        parts = line.decode("utf-8", "replace").split("\t")
-        if (len(parts) != 4 or not hmac.compare_digest(parts[0], self.token) or not parts[1]
-                or parts[2] not in PHASES or parts[3] not in RANK or self.session is not None):
+        parts = self.fields(line)
+        if parts is None or self.session is not None:
             self.bad += 1                                # malformed, or anything after the session's end
             return
         self.seen += 1
-        if self.control(*parts[1:]):
+        if self.control(*parts):
             return
-        if parts[1] not in self.results and len(self.results) >= self.max:
+        node, phase, outcome = parts
+        if node not in self.results and len(self.results) >= self.max:
             self.overflow = True
             return
-        node, phase, outcome = parts[1:]
-        self.phases.setdefault(node, set()).add(phase)
+        if not self.in_order(node, phase):
+            self.bad += 1
+            return
         if RANK[outcome] >= RANK.get(self.results.get(node, "passed"), 0):
             self.results[node] = outcome             # a test's worst outcome wins
 
     def outcomes(self) -> dict:
         """Each test's worst outcome; one that passed without all of setup, call and teardown is an error."""
-        return {n: ("error" if o == "passed" and self.phases.get(n) != TEST_PHASES else o)
+        return {n: ("error" if o == "passed" and tuple(self.phases.get(n, ())) != TEST_PHASES else o)
                 for n, o in self.results.items()}
 
     def read(self) -> None:
+        """The reader thread's body: an exception here would end the thread and lose what's left, so it's counted
+        as `bad`, which fails the verdict (GPT review round 3)."""
+        try:
+            self.drain()
+        except Exception:                                # noqa: BLE001 -- any reader bug fails the run closed
+            self.bad += 1
+
+    def drain(self) -> None:
         buf = b""
         with os.fdopen(self.fd, "rb", buffering=0) as pipe:
             while chunk := pipe.read(MAX_LINE):
@@ -134,20 +166,38 @@ def digest(path: str) -> str:
     return h.hexdigest()
 
 
+def entry(path: str) -> tuple:
+    st = os.lstat(path)
+    if os.path.islink(path):
+        return ("link", os.readlink(path))
+    if os.path.isfile(path):
+        return ("file", st.st_mode, digest(path))
+    return ("other", st.st_mode)
+
+
+def walk_error(err: OSError) -> None:
+    raise err                    # os.walk skips what it can't list; a folder we can't read hides its contents
+
+
 def snapshot(root: str) -> dict:
-    """Every entry under `root` (not following links): its mode, and a file's hash or a link's target."""
-    seen = {}
-    for folder, dirs, names in os.walk(root):
+    """`root` itself and every entry under it (not following links below it): its type and mode, and a file's hash
+    or a link's target. Raises on anything it can't read. An absent `root` is {} (a template without tests/)."""
+    if not os.path.lexists(root):
+        return {}
+    seen = {root: entry(root)}   # GPT review round 3: a mode left on tests/ itself was missed, then thawed away
+    for folder, dirs, names in os.walk(root, onerror=walk_error):
         for name in dirs + names:
             path = os.path.join(folder, name)
-            st = os.lstat(path)
-            if os.path.islink(path):
-                seen[path] = ("link", os.readlink(path))
-            elif os.path.isfile(path):
-                seen[path] = ("file", st.st_mode, digest(path))
-            else:
-                seen[path] = ("other", st.st_mode)
+            seen[path] = entry(path)
     return seen
+
+
+def changed(root: str, before: dict) -> bool:
+    """Whether the run left `root` changed; one it made unreadable counts as changed."""
+    try:
+        return snapshot(root) != before
+    except OSError:              # the run took tests/ out of our reach: reported as tampered, never as clean
+        return True
 
 
 def freeze(root: str) -> list:
@@ -215,7 +265,7 @@ def main(argv: list) -> None:
     before = snapshot(args["trusted"])
     try:
         code, timed_out, lingering, got = run_child(args, plugin_dir, secrets.token_hex(16))
-        tampered = snapshot(args["trusted"]) != before
+        tampered = changed(args["trusted"], before)
     finally:
         thaw(saved)
     verdict = {"nonce": args["nonce"], "exit": code, "timeout": timed_out, "lingering": lingering,
