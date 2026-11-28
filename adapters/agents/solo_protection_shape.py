@@ -32,6 +32,7 @@ def _status_checks_problem(req: object) -> str | None:
 
 
 API_ORIGIN = ("https", "api.github.com")
+BRANCH_TAIL = 3                                  # "branches", <branch, one segment>, "protection"
 OWNER_REPO = 3                                   # "repos", owner, repo: GitHub may answer with another case there
 
 
@@ -47,8 +48,12 @@ def same_resource(url: str, path: str) -> bool:
     got, want = u.path.lstrip("/").split("/", OWNER_REPO), path.split("/", OWNER_REPO)
     # round 8: compare the decoded BYTES of "branches/<branch>/protection": a lossy text decode made bad bytes equal
     # a real branch name holding U+FFFD
-    return (len(got) == len(want) == OWNER_REPO + 1 and [p.lower() for p in got[:-1]] == [p.lower() for p in want[:-1]]
-            and urllib.parse.unquote_to_bytes(got[-1]) == urllib.parse.unquote_to_bytes(want[-1]))
+    if len(got) != len(want) or len(got) != OWNER_REPO + 1 or [p.lower() for p in got[:-1]] != [p.lower() for p in want[:-1]]:
+        return False
+    tail_got, tail_want = got[-1].split("/"), want[-1].split("/")   # round 9: literal "/" delimiters around the branch
+    return (len(tail_got) == len(tail_want) == BRANCH_TAIL and tail_got[0] == tail_want[0] == "branches"
+            and tail_got[2] == tail_want[2] == "protection"
+            and urllib.parse.unquote_to_bytes(tail_got[1]) == urllib.parse.unquote_to_bytes(tail_want[1]))
 
 
 def problem(prot: object, path: str = "") -> str | None:

@@ -191,9 +191,9 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   well-formed object that leaves a rule out is still believed. Round 6: the `url` must name the very branch asked
   about, an error envelope (`message`) is refused, and a status-check rule needs its documented `strict` and
   `contexts`; that url must be GitHub's API origin and exactly this path (owner and repo without case, the branch
-  exactly, compared as decoded bytes; rounds 7–8). The agent's room recheck before each change has a 30 s deadline
+  exactly, between literal `/branches/` and `/protection`, compared as decoded bytes; rounds 7–9). The agent's room recheck before each change has a 30 s deadline
   (nio retries without end); a room that can't be read (a timeout, a garbled response, or Matrix answering with an
-  error; rounds 7–8) stops the batch there, and what was already changed is reported. Clearing the typing sign is
+  error, or an empty state answer; rounds 7–9) stops the batch there, as does a recheck that says no (round 9), and what was already changed is reported. Clearing the typing sign is
   best effort with its own deadline and never stops the attempt to send the result; delivery itself still depends
   on Matrix. The ask itself is on disk
   before the task goes out (`solo_jobs`), so an answer lost entirely is named at switch-off (`UNANSWERED`).

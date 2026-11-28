@@ -15,14 +15,12 @@ review rule as a repo admin (`gh pr merge --admin`).
 import asyncio
 import urllib.parse
 
-from aiohttp import ClientError
-from nio import LocalProtocolError
 
 from adapters.agents import solo_protection_shape
+from adapters.agents.solo_room_check import StopBatch, room_allows
 from adapters.agents.solo_bypass_write import NOT_FOUND, Unsure, read_actors, response_of, write_checked
 from common import github
 from common.github import GitHubError, run, run_json
-from common.room_state import StateUnreadable
 from common.solo_review import ADMIN_BYPASS, NO_BYPASS, TASK_KIND, UNSURE, checks_state, is_admin_bypass
 
 ORG_RULE = "an organization ruleset requires the review on {repo}; an organization owner adds the bypass there"
@@ -90,30 +88,11 @@ async def _change_one(agent: str, repo: str, rid: int, on: bool, still=None) -> 
             raise ValueError(f"the ruleset \"{name}\" on {repo} also requires {', '.join(more)}, which a "
                              "bypass would skip too. Put the review rule in a ruleset of its own, then switch solo review "
                              "off and on again")
-        if on and not await _room_allows(still):
-            raise ValueError(ADD_STOPPED.format(name=name))
+        if on and not await room_allows(still):
+            raise StopBatch(ADD_STOPPED.format(name=name))   # round 9: a denial stops the batch, not just this one
         if await write_checked(agent, repo, rid, name, actors, on):
             return "changed"                  # ours holds; a later change by someone else is theirs and stays
     raise ValueError(RACED.format(name=name, repo=repo, n=BYPASS_TRIES))
-
-
-MATRIX_ERRORS = (OSError, asyncio.TimeoutError, ClientError, LocalProtocolError)
-ROOM_UNREAD = "couldn't read the room right before the change ({why}), so I changed nothing more"
-ROOM_RECHECK_S = 30          # round 6: nio retries timeouts and rate limits without end; a stalled read is a refusal
-
-
-class RoomUnread(ValueError):   # round 7: the room can't be read, so no later ruleset is tried either
-    pass
-
-
-async def _room_allows(still) -> bool:
-    """still() (None: True), with a Matrix read error turned into RoomUnread (GPT review rounds 5, 7; a garbled
-    response is UnicodeDecodeError, a ValueError): ruleset() stops there and reports the ones already changed, so
-    @pm can take them out again, without waiting out the deadline once per remaining ruleset."""
-    try:
-        return not callable(still) or await asyncio.wait_for(still(), ROOM_RECHECK_S)
-    except (*MATRIX_ERRORS, UnicodeDecodeError, StateUnreadable) as e:   # round 8: an error answer too
-        raise RoomUnread(ROOM_UNREAD.format(why=str(e)[:120] or type(e).__name__)) from e
 
 
 async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
@@ -137,7 +116,7 @@ async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
         except (ValueError, GitHubError) as e:
             done[UNSURE] += [rid] if isinstance(e, Unsure) else []   # reported, never raised away
             errors.append(str(e)[:300])
-            if isinstance(e, RoomUnread):
+            if isinstance(e, StopBatch):
                 break
     if errors and not any(done.values()):
         raise ValueError("; ".join(dict.fromkeys(errors)))
@@ -274,7 +253,7 @@ async def _gate(agent: str, repo: str, pr: int, sha: str, branch: str, info: dic
 
 async def _room_still(still) -> None:
     """still: the agent adapter's one-read check of the room (solo_review.still_allowed); False: no merge."""
-    if not await _room_allows(still):
+    if not await room_allows(still):
         raise ValueError(ROOM_STOPPED)
 
 

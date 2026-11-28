@@ -77,7 +77,7 @@ async def read(client: AsyncClient, room_id: str, strict: bool = False) -> dict:
     binding's event id (every rebind is a new event, so A → B → A tells the two A's apart). Unreadable: off (fail
     closed), or with strict, room_state.StateUnreadable (never the base of a write: review)."""
     r = await client.room_get_state(room_id)
-    if not isinstance(r, RoomGetStateResponse):
+    if not isinstance(r, RoomGetStateResponse) or not r.events:   # round 9: a room always has state; none is unread
         if strict:
             raise room_state.StateUnreadable(f"couldn't read {room_id}'s state: {r}")
         return {**content(False), "bound": None, "binding_id": None, "level": "off"}

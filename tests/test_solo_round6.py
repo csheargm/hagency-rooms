@@ -5,8 +5,9 @@ import unittest
 import urllib.parse
 from unittest import mock
 
-from adapters.agents import bridge_typing, solo_github, solo_protection_shape as shape, tasks
+from adapters.agents import bridge_typing, solo_room_check, solo_protection_shape as shape, tasks
 from common import solo_review
+from common.room_state import StateUnreadable
 from tests.test_solo_github import REPO, FakeGitHub
 
 PATH = "repos/o/r/branches/main/protection"
@@ -45,6 +46,13 @@ class Shape(unittest.TestCase):
         bad = "https://api.github.com/repos/o/r/branches/a%FF/protection"
         self.assertEqual(shape.problem({**GOOD, "url": bad}, path), "a url for something else")
         self.assertIsNone(shape.problem({**GOOD, "url": "https://api.github.com/" + path}, path))
+
+
+    def test_encoded_slashes_never_stand_in_for_the_route(self):   # round 9
+        for url in ("https://api.github.com/repos/o/r/branches%2Fmain%2Fprotection",
+                    "https://api.github.com/repos/o/r/branches/main%2Fprotection"):
+            with self.subTest(url=url):
+                self.assertEqual(shape.problem({**GOOD, "url": url}, PATH), "a url for something else")
 
 
 class RoomUnreadStopsTheBatch(unittest.TestCase):
@@ -90,12 +98,36 @@ class RoomUnreadStopsTheBatch(unittest.TestCase):
         self.assertEqual((len(calls), len(gh.puts)), (1, 1))   # stopped at the first unreadable room, not per ruleset
 
 
+    def test_a_denied_recheck_stops_the_batch_too(self):   # round 9: a later "yes" never changes a later ruleset
+        gh = FakeGitHub(extra_rules=[{"type": "pull_request", "ruleset_id": 43},
+                                     {"type": "pull_request", "ruleset_id": 44}])
+        gh.rulesets[44] = {**gh.rulesets[43], "id": 44}
+        answers = iter([True, False, True])
+
+        async def still():
+            return next(answers)
+        with gh.patch():
+            out = asyncio.run(tasks.handle("cx-agent", "codex", None, {"kind": solo_review.TASK_KIND, "repo": REPO,
+                                                                       "on": True, "_still": still}))
+        self.assertEqual((out["changed"], len(gh.puts)), ([42], 1))
+
+    def test_an_empty_state_answer_is_unreadable_for_a_strict_read(self):   # round 9
+        from nio import RoomGetStateResponse
+        client = mock.Mock()
+
+        async def empty(room_id):
+            return RoomGetStateResponse([], "!r")
+        client.room_get_state = empty
+        with self.assertRaises(StateUnreadable):
+            asyncio.run(solo_review.read(client, "!r", strict=True))
+
+
 class StalledRecheck(unittest.TestCase):
     def test_a_room_read_that_never_returns_is_a_refusal_not_a_hang(self):
         async def never():
             await asyncio.sleep(3600)
-        with mock.patch.object(solo_github, "ROOM_RECHECK_S", 0.05), self.assertRaisesRegex(ValueError, "couldn't read the room"):
-            asyncio.run(asyncio.wait_for(solo_github._room_allows(never), 5))
+        with mock.patch.object(solo_room_check, "ROOM_RECHECK_S", 0.05), self.assertRaisesRegex(ValueError, "couldn't read the room"):
+            asyncio.run(asyncio.wait_for(solo_room_check.room_allows(never), 5))
 
 
 class TypingOff(unittest.TestCase):
