@@ -72,16 +72,16 @@ def bypass_ok(state: dict, repo: str | None) -> bool:
 
 
 async def read(client: AsyncClient, room_id: str, strict: bool = False) -> dict:
-    """This room's solo review state now, with "bound": the room's repo from the same read, and "binding_id": that
+    """This room's solo review state now, with "bound": the room's repo from the same read ("level": its mode), and "binding_id": that
     binding's event id (every rebind is a new event, so A → B → A tells the two A's apart). Unreadable: off (fail
     closed), or with strict, room_state.StateUnreadable (never the base of a write: review)."""
     r = await client.room_get_state(room_id)
     if not isinstance(r, RoomGetStateResponse):
         if strict:
             raise room_state.StateUnreadable(f"couldn't read {room_id}'s state: {r}")
-        return {**content(False), "bound": None, "binding_id": None}
-    pm = room_state.pm_id(client)
-    return {**state_in(r.events, pm), "bound": room_state.repo_in(room_state.binding_in(r.events, pm)),
+        return {**content(False), "bound": None, "binding_id": None, "level": "off"}
+    pm, binding = room_state.pm_id(client), room_state.binding_in(r.events, room_state.pm_id(client))
+    return {**state_in(r.events, pm), "bound": room_state.repo_in(binding), "level": room_state.level_of(binding),
             "binding_id": (room_state.binding_event(r.events, pm) or {}).get("event_id")}
 
 
@@ -92,9 +92,23 @@ async def enabled(client: AsyncClient, room_id: str) -> bool:
 
 async def still_allowed(client: AsyncClient, room_id: str, repo: str | None) -> bool:
     """An admin merge into `repo` may still go ahead: the room is Autonomous, solo review is on, and `repo` is the
-    room's repo, read now (review: never into another repo)."""
+    room's repo, all from ONE read now (review: never into another repo; GPT review round 3: two reads let a
+    switch land between them)."""
     state = await read(client, room_id)
-    return live(state, state["bound"]) and state["bound"] == repo and await room_state.level(client, room_id) == "autonomous"
+    return live(state, state["bound"]) and state["bound"] == repo and state["level"] == "autonomous"
+
+
+async def task_repo(client: AsyncClient, room_id: str, task: dict) -> str | None:
+    """The room's repo for the agent's check before it runs a task (None: refused as the wrong repo). A task that
+    names the binding event its 👍 was given under gets it only while that very binding is the room's (GPT review
+    round 3: A → B → A during dispatch); one without (a removal, other steps, an older @pm): by repo, as before."""
+    if not task.get("binding"):
+        return await room_state.repo_of(client, room_id)
+    try:
+        repo, binding = await room_state.binding_ref(client, room_id)
+    except room_state.StateUnreadable:
+        return None                           # fail closed: refused, and the agent's answer says so; never blind
+    return repo if binding == task["binding"] else None
 
 
 PASSED = ("SUCCESS", "NEUTRAL", "SKIPPED")

@@ -149,7 +149,10 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   PR's target and the branch's policy are read, then the merge runs, and only the head is pinned by GitHub.
   Round 2 (GPT review) narrows that: right before `gh pr merge --admin` (after the room re-check), the default
   branch, the PR (base, head, checks) and the branch's rules and classic protection are read again, and a
-  retarget, a moved default branch or a rule tightened meanwhile refuses. **Remaining window, not closed:** a
+  retarget, a moved default branch or a rule tightened meanwhile refuses. Round 3 (GPT review): the room is
+  re-checked once more after those reads, right before the merge, from one Matrix read of binding, mode and
+  solo state (`still_allowed`); a stop or an off after that last Matrix read is not seen either (one Matrix
+  round trip plus the merge call). **Remaining window, not closed:** a
   retarget to a strict branch with the same head, or a strict (or any other) rule added, in the few API round
   trips between that last read and GitHub acting on the merge, is not seen, and `--admin` would skip it. Only
   a server-enforced merge path (a merge queue, or GitHub checking the base itself) would close it; until then
@@ -164,7 +167,9 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   not a refusal. A failure to remove the request's temp file never replaces the write's outcome, and one that
   stops a request before it is sent reports only that ruleset, keeping every other one's result (round 2) and @pm records it as added (GPT review: else it
   stayed on GitHub with no record, a later enable said "already" and switching off had nothing to take out).
-  Switching off then takes it out; one that was never there comes back "gone". The ask itself is on disk
+  Switching off then takes it out; one that was never there comes back "gone", and only on GitHub's own 404
+  status for reading it (`solo_bypass_write.read_status`, round 3) from an account still the repo's admin: any
+  other failure keeps it on record. The ask itself is on disk
   before the task goes out (`solo_jobs`), so an answer lost entirely is named at switch-off (`UNANSWERED`).
 - **A 👍 binds to the repo it was asked for.** The switch is written under the same lock as the room's binding
   (`room_state.binding_lock`, also held by `write_level` and `write_unbound`; GPT review: two locks let a rebind
@@ -176,6 +181,10 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   counts every enable that began before it (its 👍 already taken, still reading the room or waiting for the
   binding lock) as stale: `solo_off` notes the off before its own write, and `write_solo` checks the binding
   event and that count under the shared lock before writing on. The count lives in @pm's memory: a restart
-  also ends any enable in flight, so nothing is lost with it.
+  also ends any enable in flight, so nothing is lost with it. Round 3 (GPT review): the bypass 👍's binding event
+  and off count are carried through dispatch (`ask_ruleset`), checked again after the agent is chosen and under
+  the lock (`record_on`), and the task names the binding, which the agent checks itself before it writes
+  (`solo_review.task_repo`). Left: a rebind after the agent's own read and before its GitHub write (one Matrix
+  round trip) is not seen; what the agent added is still recorded or named by @pm (`on_solo_result`).
 - **A ruleset answer counts after its owner left the room**, from the very agent it was asked of only
   (`awaited_solo`); before, it was dropped and the bypass it added went unrecorded.

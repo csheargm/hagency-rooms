@@ -29,6 +29,7 @@ SAFE_RULES = {"pull_request", "deletion", "non_fast_forward", "required_linear_h
               "required_status_checks"}
 MERGE_STATES = ("BLOCKED", "CLEAN", "HAS_HOOKS")   # never BEHIND, DIRTY, UNSTABLE, UNKNOWN or DRAFT
 CHECK_WAIT_S, CHECK_POLL_S = 600, 20
+ROOM_STOPPED = "the room stopped, or solo review was switched off, while the checks ran"
 BYPASS_TRIES = 3                                   # writes of the bypass list a concurrent change may undo
 RACED = ("someone else changed the bypass list of the ruleset \"{name}\" on {repo} while I updated it, {n} times; "
          "check its Bypass list on GitHub, then switch solo review off and on again")
@@ -232,20 +233,27 @@ async def _gate(agent: str, repo: str, pr: int, sha: str, branch: str, info: dic
     return rules
 
 
+async def _room_still(still) -> None:
+    """still: the agent adapter's one-read check of the room (solo_review.still_allowed); False: no merge."""
+    if callable(still) and not await still():
+        raise ValueError(ROOM_STOPPED)
+
+
 async def admin_merge(agent: str, repo: str, n: int, pr: int, sha: str, still=None) -> dict:
     """Solo mode's merge past the review rule as an admin: the reviewed commit, into the default branch, every
     check green, and only when the review is the only rule --admin would skip. still: the agent adapter's own
     re-read of the room (Autonomous, solo review on), asked again right before the merge (GPT review: the wait
     for checks may be long). Then the default branch, the PR's base and the branch's rules are read once more
-    (GPT review: a retarget or a tightened rule meanwhile); a change after that last read isn't seen (ADR 0023)."""
+    (GPT review: a retarget or a tightened rule meanwhile), and the room once more after those reads, right before
+    the merge (GPT review round 3: a stop during them); a change after the last reads isn't seen (ADR 0023)."""
     branch = await _default_branch(agent, repo)
     rules = await _gate(agent, repo, pr, sha, branch, await _ready_pr(agent, repo, pr))
     if not await can_bypass(agent, repo, rules):
         raise ValueError(NO_BYPASS)
-    if callable(still) and not await still():
-        raise ValueError("the room stopped, or solo review was switched off, while the checks ran")
+    await _room_still(still)
     if await _default_branch(agent, repo) != branch:
         raise ValueError(f"{repo}'s default branch changed while PR #{pr}'s checks ran; a person merges")
     await _gate(agent, repo, pr, sha, branch, await _pr_info(agent, repo, pr))
+    await _room_still(still)
     await run(["pr", "merge", str(pr), "-R", repo, "--squash", "--admin", "--match-head-commit", sha], agent)
     return {"kind": "merge", "issue": n, "pr": pr, "line": f"merged PR #{pr} (closes #{n}; solo review)"}

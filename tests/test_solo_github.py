@@ -24,15 +24,12 @@ def solo_github_state(events):
 
 class FakeGitHub:
     def __init__(self, bypass=None, source="Repository", can_bypass="pull_requests_only", readable=True, extra_rules=()):
-        self.rulesets = {i: {"id": i, "current_user_can_bypass": can_bypass} for i in (42, 43)}
-        for rs in self.rulesets.values():
-            if readable:
-                rs["bypass_actors"] = list(bypass or [])
+        self.rulesets = {i: {"id": i, "current_user_can_bypass": can_bypass,
+                             **({"bypass_actors": list(bypass or [])} if readable else {})} for i in (42, 43)}
         self.rules = [{"type": "pull_request", "ruleset_id": 42, "ruleset_source_type": source},
                       {"type": "deletion", "ruleset_id": 42}, *extra_rules]
         self.puts, self.ran, self.pr, self.protection = [], [], {}, None   # None: no classic protection (404)
-        self.missing: set[int] = set()                                       # rulesets deleted on GitHub
-        self.admin = True
+        self.missing, self.admin = set(), True                               # rulesets deleted on GitHub
 
     async def run_json(self, args, agent=None):
         if args[:2] == ["repo", "view"]:
@@ -54,6 +51,8 @@ class FakeGitHub:
         raise AssertionError(args)
 
     async def run(self, args, agent=None, **kw):
+        if "--silent" in args and int(args[1].rsplit("/", 1)[1]) in self.missing:   # read_status: GitHub's own 404
+            raise solo_github.GitHubError("gh: Not Found (HTTP 404)", "HTTP/2.0 404 Not Found\n")   # (else: "")
         self.ran.append(args)
         if args[:3] == ["api", "-X", "PUT"]:
             with open(args[args.index("--input") + 1]) as f:

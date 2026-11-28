@@ -109,8 +109,8 @@ class LostReadBack(FakeGitHub):
 
     async def run(self, args, agent=None, **kw):
         put = args[:3] == ["api", "-X", "PUT"]
-        if put and self.status_line.startswith("HTTP/2.0 4"):
-            self.ran.append(args)             # refused: GitHub wrote nothing
+        if put and self.status_line.startswith("HTTP/2.0 4") and not self.status_line.startswith("HTTP/2.0 408"):
+            self.ran.append(args)             # refused: GitHub wrote nothing (a 408 timeout may have landed)
             raise solo_github.GitHubError(self.put_error, self.status_line)
         out = await super().run(args, agent, **kw)
         self.wrote = self.wrote or put
