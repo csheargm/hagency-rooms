@@ -13,6 +13,7 @@ from common import room_state
 
 SOLO_EVENT = "xyz.hagencylabs.solo_review"
 TASK_KIND = "solo_ruleset"     # @pm → the room owner's agent: let repo admins merge past GitHub's review rule
+UNSURE = "unsure"              # its answer: rulesets whose bypass write may have landed (recorded as added)
 # GitHub's "Repository admin" role (actor_id 5), allowed past a ruleset only when merging a pull request.
 ADMIN_BYPASS = {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request"}
 NO_BYPASS = "GitHub's review rule doesn't let this account merge past it"   # in a failed merge's error

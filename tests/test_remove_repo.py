@@ -178,7 +178,7 @@ class ReviewFixes(Setup):
 
     def test_a_demotion_while_waiting_for_the_binding_lock_counts(self):
         async def go():
-            lock = self.lp.__dict__.setdefault("_binding_lock", asyncio.Lock())
+            lock = room_state.binding_lock(self.lp)
             async with lock:                                                # a mode write in progress
                 job = asyncio.create_task(console.act(self.lp, "!a", ANNA, "unrepo", SURE))
                 await asyncio.sleep(0.01)

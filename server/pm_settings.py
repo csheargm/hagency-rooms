@@ -278,7 +278,7 @@ class Settings(Projects):
         """Write the room's level (and repo): callers have checked that a moderator asked. A room that only
         discusses a repo another room runs never leaves "off". Every binding write reads and writes under
         one short lock (not the poll's), so a "stop" can't write back a repo a rebind just replaced."""
-        async with self.__dict__.setdefault("_binding_lock", asyncio.Lock()):
+        async with room_state.binding_lock(self):
             bound_repo, bound_discussion = await room_state.binding_of(self.client, room_id)   # one read
             repo = repo or bound_repo
             if repo is None:

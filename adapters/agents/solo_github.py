@@ -20,7 +20,7 @@ import urllib.parse
 
 from common import github
 from common.github import GitHubError, run, run_json
-from common.solo_review import ADMIN_BYPASS, NO_BYPASS, TASK_KIND, checks_state, is_admin_bypass
+from common.solo_review import ADMIN_BYPASS, NO_BYPASS, TASK_KIND, UNSURE, checks_state, is_admin_bypass
 
 NOT_ADMIN = ("your GitHub account can't change {repo}'s rules (it must be the repo's admin; GitHub said: {why}). "
              "A repo admin adds the bypass on GitHub instead")
@@ -37,8 +37,10 @@ CHECK_WAIT_S, CHECK_POLL_S = 600, 20
 BYPASS_TRIES = 3                                   # writes of the bypass list a concurrent change may undo
 RACED = ("someone else changed the bypass list of the ruleset \"{name}\" on {repo} while I updated it, {n} times; "
          "check its Bypass list on GitHub, then switch solo review off and on again")
-BEHIND = ("PR #{pr} is behind {branch}, and {repo}'s rules require it to be up to date (--admin would skip that). "
-          "Update the branch; once its checks pass, a repo admin merges it on GitHub")
+STRICT = ("{repo}'s rules require PR #{pr} to be up to date with {branch}. --admin would skip that, and {branch} can "
+          "move while it merges, so a repo admin merges it on GitHub (update the branch first if it is behind)")
+UNSURE_LINE = "I may have let repo admins past the ruleset \"{name}\" on {repo} but couldn't confirm it ({why})"
+REFUSED = "HTTP 4"                                 # gh's words for a request GitHub refused: nothing was written
 
 
 def _repo(task: dict) -> str:
@@ -105,10 +107,9 @@ async def _read_actors(agent: str, repo: str, rid: int, on: bool) -> tuple[dict 
 
 
 async def _change_one(agent: str, repo: str, rid: int, on: bool) -> str:
-    """"changed", "already" or "gone" (nothing of Hagency's there to take out) for one ruleset; raises ValueError
-    with what is wrong. GitHub has no conditional write for rulesets (no ETag), so each write is read back
-    (nightly review): a concurrent change that undid ours means a fresh read and another try, bounded. One that
-    lands between our read and our write (one round trip) can't be seen: ADR 0023 says so."""
+    """"changed", "already" or "gone" (nothing of Hagency's there to take out) for one ruleset; else ValueError. No
+    ETag on rulesets, so each write is read back (nightly review): one undone meanwhile is tried again, bounded; one
+    landing between our read and our write (one round trip) can't be seen: ADR 0023 says so."""
     name: object = rid
     for _ in range(BYPASS_TRIES):
         rs, actors = await _read_actors(agent, repo, rid, on)
@@ -121,10 +122,30 @@ async def _change_one(agent: str, repo: str, rid: int, on: bool) -> str:
             raise ValueError(f"the ruleset \"{name}\" on {repo} also requires {', '.join(more)}, which a "
                              "bypass would skip too. Put the review rule in a ruleset of its own, then switch solo review "
                              "off and on again")
-        await _put_bypass(agent, repo, rid, [*actors, ADMIN_BYPASS] if on else [a for a in actors if a != ADMIN_BYPASS])
-        if (ADMIN_BYPASS in (await _read_actors(agent, repo, rid, on))[1]) == on:
+        if await _write_checked(agent, repo, rid, name, actors, on):
             return "changed"                  # ours holds; a later change by someone else is theirs and stays
     raise ValueError(RACED.format(name=name, repo=repo, n=BYPASS_TRIES))
+
+
+class Unsure(ValueError):   # the bypass write may have landed, but whether it did couldn't be read (nightly review)
+    pass
+
+
+async def _write_checked(agent: str, repo: str, rid: int, name: object, actors: list[dict], on: bool) -> bool:
+    """Write the bypass list, read it back: True when ours holds. On, unconfirmed and not plainly refused: Unsure,
+    which @pm records as added so switching off takes it out (nightly review). Off: it stays on record anyway."""
+    try:
+        await _put_bypass(agent, repo, rid, [*actors, ADMIN_BYPASS] if on else [a for a in actors if a != ADMIN_BYPASS])
+    except ValueError as e:
+        if on and REFUSED not in str(e.__cause__):
+            raise Unsure(UNSURE_LINE.format(name=name, repo=repo, why=str(e.__cause__)[:120])) from e
+        raise
+    try:
+        return (ADMIN_BYPASS in (await _read_actors(agent, repo, rid, on))[1]) == on
+    except (GitHubError, ValueError) as e:
+        if not on:
+            raise
+        raise Unsure(UNSURE_LINE.format(name=name, repo=repo, why=str(e)[:120])) from e
 
 
 async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
@@ -137,7 +158,7 @@ async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
         targets = await review_rulesets(agent, repo)
     else:
         targets = [(i, "Repository") for i in task.get("rulesets") or [] if isinstance(i, int)]
-    done: dict[str, list[int]] = {"changed": [], "already": [], "gone": []}
+    done: dict[str, list[int]] = {"changed": [], "already": [], "gone": [], UNSURE: []}
     errors: list[str] = []
     for rid, source in targets:
         try:
@@ -146,6 +167,7 @@ async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
             if outcome := await _change_one(agent, repo, rid, on):
                 done[outcome].append(rid)
         except (ValueError, GitHubError) as e:
+            done[UNSURE] += [rid] if isinstance(e, Unsure) else []   # reported, never raised away
             errors.append(str(e)[:300])
     if errors and not any(done.values()):
         raise ValueError("; ".join(dict.fromkeys(errors)))
@@ -237,14 +259,6 @@ def must_be_current(rules: list[dict], prot: dict) -> bool:
         (prot.get("required_status_checks") or {}).get("strict") is True
 
 
-async def behind_by(agent: str, repo: str, branch: str, sha: str) -> int:
-    """How many of the base branch's commits the reviewed head lacks (GitHub's compare); unreadable: ValueError."""
-    info = await run_json(["api", f"repos/{repo}/compare/{urllib.parse.quote(branch, safe='')}...{sha}"], agent)
-    if not isinstance(info, dict) or not isinstance(info.get("behind_by"), int):
-        raise ValueError(f"couldn't tell whether commit {sha[:7]} is behind {branch}, so a person merges")
-    return info["behind_by"]
-
-
 async def _ready_pr(agent: str, repo: str, pr: int) -> dict:
     """The PR once every check finished (waits up to CHECK_WAIT_S); raises ValueError when it can't merge."""
     for _ in range(CHECK_WAIT_S // CHECK_POLL_S):
@@ -275,8 +289,8 @@ async def admin_merge(agent: str, repo: str, n: int, pr: int, sha: str, still=No
     prot = await classic_protection(agent, repo, branch)
     if not required_checks_passed(rules, info.get("statusCheckRollup"), classic_checks(repo, prot)):
         raise ValueError(f"a check {repo}'s rules require hasn't passed on PR #{pr}")
-    if must_be_current(rules, prot) and await behind_by(agent, repo, branch, sha):
-        raise ValueError(BEHIND.format(pr=pr, branch=branch, repo=repo))   # never a stale head (nightly review)
+    if must_be_current(rules, prot):          # GPT review: a compare first still raced a base that moved after it,
+        raise ValueError(STRICT.format(pr=pr, branch=branch, repo=repo))   # and GitHub has no "only if base is X"
     if not await can_bypass(agent, repo, rules):
         raise ValueError(NO_BYPASS)
     if callable(still) and not await still():
