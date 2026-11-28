@@ -129,11 +129,15 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   finds the lock held exits 1, so `restart: on-failure` retries it (Docker's backoff) until the old one is gone;
   "not configured" alone exits 0 and stays stopped.
 - A demo repo counts as free for @pm only if the Trial App's installation reaches it; a build that finds no seeded
-  issue gives its lease back at once.
+  issue gives its lease back at once and tries the next free repo in the same request. An empty repo is passed over
+  by leases and by the heartbeat's free count for `EMPTY_RECHECK_S` (15 min; kept in the worker's memory, so a
+  restart looks again), and when no repo has work the build fails as `no_issue`, which is given back (GPT review:
+  one empty repo starved the pool and charged the visitor). Residual: a free count read from GitHub before a repo
+  is found empty can still admit one build, which then fails and is given back.
 - While the AI budget is stopped or the day's sandbox time is used, the worker claims nothing, says why in its
   heartbeat (`paused`), and fails what waits as "paused"; it also publishes how many demo repos are free. @pm
   refuses before counting when builds are paused or every repo is someone else's. A build the server failed
-  (`trial_build.REFUNDED`: budget, no repo, paused, off, restart, sandbox, GitHub, model, a crash) is given back.
+  (`trial_build.REFUNDED`: budget, no repo, no seeded issue, paused, off, restart, sandbox, GitHub, model, a crash) is given back.
   The give-back is written first, keyed by job id in the same write as the counts (`trial_gate.Usage.give_back`),
   then the job is marked: a crash between the two is retried on the next relay round as a no-op, never lost or
   doubled (nightly review). Each model call reserves a high estimate that covers the tool schemas and earlier tool

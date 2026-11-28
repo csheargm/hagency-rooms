@@ -35,7 +35,7 @@ from server import trial_verdict
 
 log = logging.getLogger("trial-build")
 NO_REVIEW = "(the AI self-check couldn't be posted on GitHub; please read the change yourself)"
-WHY = {"no_repo": "every demo repo is in use just now", "no_issue": "the demo repo has no open issue to work on",
+WHY = {"no_repo": "every demo repo is in use just now", "no_issue": "no demo repo has an open issue to work on just now",
        "github": "GitHub couldn't be reached, or refused", "sandbox": "the sandbox couldn't be used",
        "unsafe": "the sandbox's safety check failed, so it was stopped", "patch": "the change was refused",
        "time": "it ran out of time", "steps": "it used all its steps without finishing",
@@ -45,7 +45,7 @@ WHY = {"no_repo": "every demo repo is in use just now", "no_issue": "the demo re
        "restart": "the server restarted during the build", "off": "trial builds were switched off",
        "paused": "builds are paused for now (today's sandbox time or the AI budget is used up)"}
 # Failures that were the server's doing, not the build's: the visitor's build is given back (independent review).
-REFUNDED = {"budget", "no_repo", "paused", "off", "restart", "sandbox", "unsafe", "github", "model", "error"}
+REFUNDED = {"budget", "no_repo", "no_issue", "paused", "off", "restart", "sandbox", "unsafe", "github", "model", "error"}
 
 
 class Failed(RuntimeError):
@@ -211,19 +211,36 @@ async def finish_pr(d: Deps, token: str, repo: str, number: int, review: str) ->
 
 
 async def read_repo(d: Deps, job_id: str, github_id: int) -> tuple[str, tuple, dict, dict]:
-    repo = await d.pool.lease(d.gh, github_id)
-    try:
-        token = await d.gh.token(repo)
+    """The leased repo and its work. One with no seeded issue is passed over for the next free one in this same
+    request (GPT review: an empty first repo starved the pool); none with work left: "no_issue", given back."""
+    found_empty = False
+    for _ in d.pool.repos:                        # each repo is tried at most once: an empty one is skipped next
         try:
-            base = await d.gh.base(token, repo)
-            issue = pick(await d.gh.seeded_issues(token, repo), job_id)
-            pristine = await d.gh.tarball(token, repo, base[1])
-        finally:
-            await d.gh.revoke(token)
-    except (trial_github.github.GitHubError, Failed):
-        d.pool.release(repo)                      # a repo GitHub refuses, or with no seeded issue (nightly review),
-        raise                                     # isn't theirs to keep: the next try leases another (GPT review)
-    return repo, base, issue, pristine
+            repo = await d.pool.lease(d.gh, github_id)
+        except trial_pool.NoRepoFree:
+            if found_empty:
+                raise Failed("no_issue") from None
+            raise
+        try:
+            return (repo, *await read_work(d, job_id, repo))
+        except Failed:
+            d.pool.emptied(repo)                  # no seeded issue (nightly review): released, skipped a while,
+            d.pool_seen, found_empty = None, True   # and the next heartbeat no longer counts it free
+        except trial_github.github.GitHubError:
+            d.pool.release(repo)                  # a repo GitHub refuses isn't theirs to keep: the next try
+            raise                                 # leases another (GPT review)
+    raise Failed("no_issue")
+
+
+async def read_work(d: Deps, job_id: str, repo: str) -> tuple[tuple, dict, dict]:
+    """(base, the issue picked, the pristine files) of `repo`; Failed("no_issue") when it has no seeded issue."""
+    token = await d.gh.token(repo)
+    try:
+        base = await d.gh.base(token, repo)
+        issue = pick(await d.gh.seeded_issues(token, repo), job_id)
+        return base, issue, await d.gh.tarball(token, repo, base[1])
+    finally:
+        await d.gh.revoke(token)
 
 
 async def build(d: Deps, job_id: str, job: dict) -> tuple[str, dict]:
