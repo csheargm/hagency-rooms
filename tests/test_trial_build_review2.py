@@ -88,12 +88,6 @@ class Output(unittest.TestCase):
         self.assertEqual(run(sandbox.E2BBox(FakeSbx([], [b"ab"])).read("src/a.py", 10)), b"ab")
 
 
-class Verdict(unittest.TestCase):
-    def test_a_report_must_name_failures_and_errors(self):
-        self.assertIsNone(trial_build.report_counts('<testsuite tests="3">'))
-        self.assertEqual(trial_build.report_counts(kit.junit(passed=2)), (2, 0))
-
-
 class Recycle(unittest.TestCase):
     def setUp(self):
         self.fake = kit.FakeTrialGitHub({kit.REPO: kit.TEMPLATE})

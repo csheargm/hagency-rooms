@@ -23,13 +23,20 @@ class Checks(unittest.TestCase):
             run(sandbox.check_egress(box))
         self.assertIn("safety", str(e.exception))
 
-    def test_a_closed_or_hanging_probe_passes(self):
+    def test_a_closed_probe_passes_but_a_hanging_or_timed_out_one_is_refused(self):
         run(sandbox.check_egress(run(sandbox_fake.FakeSandboxes().create(sandbox.BUILD, "j"))))
+        for refused in (7, 35, 56):                       # connect refused, TLS cut, reset: positive signals
+            run(sandbox.check_egress(run(sandbox_fake.FakeSandboxes(probe_exit=refused).create(sandbox.BUILD, "j"))))
 
         class Hangs:
             async def run(self, cmd, timeout=0):
                 raise asyncio.TimeoutError()
-        run(sandbox.check_egress(Hangs()))
+        with self.assertRaises(sandbox.SandboxError) as e:    # nightly review: a hang proves nothing (fail closed)
+            run(sandbox.check_egress(Hangs()))
+        self.assertIn("safety", str(e.exception))
+        curl_timed_out = run(sandbox_fake.FakeSandboxes(probe_exit=28).create(sandbox.BUILD, "j"))
+        with self.assertRaises(sandbox.SandboxError):
+            run(sandbox.check_egress(curl_timed_out))
 
     def test_the_environment_holds_nothing_beyond_plain_settings(self):
         clean = run(sandbox_fake.FakeSandboxes(environ="PATH=/usr/bin\nHOME=/home/user\nLANG=C.UTF-8\n").create(sandbox.TEST, "j"))

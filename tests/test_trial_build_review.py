@@ -26,23 +26,22 @@ def run(coro):
 
 class VacuousPasses(BuildBase):
     """Finding 2: a run that tests nothing, or a runner from the repo, is never a pass."""
-    def verdict(self, report: str | None, code: int = 0):
+    def verdict(self, outcome: str | None = "passed", **over):
         def on_run(box, cmd):
-            if box.kind == sandbox.TEST and "--junitxml" in cmd:
-                if report is not None:
-                    box.outside[trial_build.REPORT] = report.encode()
-                return sandbox.Result(code)
+            args = kit.harness_args(cmd)
+            if box.kind == sandbox.TEST and args:
+                return sandbox.Result(0, "" if outcome is None else kit.signed_verdict(box, args, outcome, **over))
             return kit.on_run(box, cmd)
         job = self.queue_and_run(kit.deps(self.folder, sandboxes=sandbox_fake.FakeSandboxes(on_run)))
         return job["outcome"].get("why", job["state"])
 
-    def test_all_skipped_or_no_report_or_failures_despite_exit_0(self):
-        self.assertEqual(self.verdict(kit.junit(passed=0, skipped=3)), "tests_unrun")
+    def test_all_skipped_or_no_verdict_or_failures_despite_exit_0(self):
+        self.assertEqual(self.verdict("skipped", exit=0), "tests_failed")
         self.assertEqual(self.verdict(None), "tests_unrun")
-        self.assertEqual(self.verdict("<html>not a report</html>"), "tests_unrun")
-        self.assertEqual(self.verdict(kit.junit(passed=2, failed=1)), "tests_failed")
-        self.assertEqual(self.verdict(kit.junit(passed=1), code=1), "tests_failed")
-        self.assertEqual(self.verdict(kit.junit(passed=1)), trial_jobs.DONE)
+        self.assertEqual(self.verdict(results={}), "tests_unrun")
+        self.assertEqual(self.verdict("failed", exit=0), "tests_failed")
+        self.assertEqual(self.verdict("passed", exit=1), "tests_failed")
+        self.assertEqual(self.verdict(), trial_jobs.DONE)
 
     def test_a_stand_in_for_the_runner_is_refused(self):
         pristine = {"src/a.py": ("100644", b"x\n")}

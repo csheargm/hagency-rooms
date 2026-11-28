@@ -47,12 +47,30 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   - BUILD sandbox: our pinned template (`TRIAL_E2B_TEMPLATE`), 2 vCPU, 1 GiB, E2B timeout 15 min, `envs={}`. Egress
     `deny_out` all traffic, `allow_out` only `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org` (E2B: allow
     wins over deny; with a domain allowed, its default DNS server 8.8.8.8 is reachable too). Before anything is
-    uploaded: a blocked host (`example.com`) is probed and must not answer, and `env` must hold only plain settings
+    uploaded: a blocked host (`example.com`) is probed and must be positively refused (curl: resolve failed,
+    connect refused or unreachable, TLS cut, empty reply, reset); a timeout, curl's or ours, is inconclusive and
+    refuses the build (nightly review: fail closed; if E2B's firewall silently drops rather than refuses, every
+    build is refused until the probe gets a positive signal, which the live check below must confirm), and `env` must hold only plain settings
     (no credential-like names); otherwise the build is refused ("stopped for safety").
   - TEST sandbox: fresh, `allow_internet_access=False`, the pristine tree plus the validated patch, the template's
     fixed test command (never one taken from the repo: `python -P -m pytest -c /dev/null --rootdir=. … tests`, no plugin
     auto-loading, so no repo config, conftest outside the template's or plugin is read; every pytest config file is
-    refused in a patch anyway). The verdict: exit 0 AND its JUnit report shows at least one passed test and none failed.
+    refused in a patch anyway). **The verdict** (`server/trial_verdict.py`, nightly review): never an exit code or
+    a report file the patched code could write. The tests that must pass are read on our side by parsing the
+    pristine template's test files (a patch can't touch them). In the sandbox our harness
+    (`server/trial_harness.py`, `python3 -I -S`, stdlib only) is the parent of the test command: it takes a one-run
+    HMAC key from an uploaded file and deletes it before the tests start, makes itself non-dumpable (prctl), gives
+    the test process its stdout/stderr only to /dev/null, collects each test's outcome from our pytest plugin
+    (`trial_harness_plugin.py`) over a pipe with a per-run token, and prints one HMAC-signed line with the run's
+    nonce. Pass only if: exactly one correctly signed line, every expected test reported passed, nothing failed,
+    skipped, malformed or left holding the pipe, exit 0. Anything missing, unparseable or contradictory fails.
+    **What remains forgeable**, said to the visitor ("the tests reported passing; code written to cheat could
+    still fake that, so a person reads the change before merging") and in the PR's self-check: the code under test
+    runs in the same process as the tests, so code written to cheat (finding the token and the pipe in its own
+    process, special-casing the tests' inputs, rewriting a later test file on disk before pytest imports it) can
+    still make tests report passing; such a cheat has to be in the diff, under `src/`, which the AI self-check and
+    the person who merges read. If the sandbox user can `sudo`, it could also read the harness's memory and key.
+    A template test that is skipped counts as not passed (seed the template without skips).
   - Every sandbox is killed in `finally`; a reaper kills any of ours older than 20 min (metadata `hagency=trial-build`),
     and all of them when the worker starts or is switched off.
 - **The tool loop** (`server/trial_tools.py`) runs in the worker: tools `run`, `read_file`, `write_file`, `list_dir`,
@@ -124,8 +142,9 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   is untouched and the worker holds fewer secrets. Per-IP and per-email-domain caps are not possible from Matrix events
   (no IP), so the per-GitHub-account caps and the 30-day age carry the abuse limit.
 - Prompt injection's worst case: a bad diff in a demo repo, shown as a PR, tested from the pristine copy with the fixed
-  command. Changed source can still make that command pass dishonestly (e.g. exiting 0 at import): the reviewer and the
-  person who merges are the last check, and the PR says it was written by AI in a sandbox.
+  command under the harness. Exiting 0 at import, a faked report or a printed verdict no longer pass (the verdict
+  above), but changed source written to cheat can still make tests report passing: the reviewer and the person
+  who merges are the last check, and the PR says it was written by AI in a sandbox.
 - Before launch (R6): an end-to-end run on a real demo repo (claim, PR, review, ready), a live check that the egress probe
   fails closed on E2B, and measuring the chosen model's tool calling on the seeded issues (`TRIAL_BUILD_MODEL`), so a
   weak model isn't mistaken for a broken flow.
