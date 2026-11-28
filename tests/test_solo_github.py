@@ -11,6 +11,7 @@ from unittest import mock
 
 from adapters.agents import solo_bypass_write, solo_github, tasks
 from common import github, solo_review
+from tests.test_solo_classic_status import protection_response
 
 REPO = "o/r"
 OTHER = {"actor_id": 9, "actor_type": "Team", "bypass_mode": "always"}
@@ -38,10 +39,8 @@ class FakeGitHub:
             return self.rules
         if args[1] == f"repos/{REPO}":
             return {"permissions": {"admin": self.admin}}
-        if args[1] == f"repos/{REPO}/branches/main/protection":
-            if self.protection is None:
-                raise solo_github.GitHubError("gh: Branch not protected (HTTP 404)")
-            return self.protection
+        if args[1] == f"repos/{REPO}/rulesets?per_page=100&includes_parents=false":   # _listed_without
+            return [{"id": i} for i in self.rulesets if i not in self.missing]
         if args[1].startswith(f"repos/{REPO}/rulesets/") and int(args[1].rsplit("/", 1)[1]) in self.missing:
             raise solo_github.GitHubError("gh: Not Found (HTTP 404)")
         if args[1].startswith(f"repos/{REPO}/rulesets/"):
@@ -51,7 +50,8 @@ class FakeGitHub:
         raise AssertionError(args)
 
     async def run(self, args, agent=None, **kw):
-        if "--silent" in args and args[1].endswith("/protection"): return f"HTTP/2.0 {404 if self.protection is None else 200}\n"
+        if args[1].endswith("/protection"):   # classic_protection: one response, status line and body
+            return protection_response(self.protection)
         if "--silent" in args and int(args[1].rsplit("/", 1)[1]) in self.missing:   # read_status: GitHub's own 404
             raise solo_github.GitHubError("gh: Not Found (HTTP 404)", "HTTP/2.0 404 Not Found\n")   # (else: "")
         self.ran.append(args)

@@ -111,7 +111,8 @@ class SoloRules(SoloCode):
             if repo and on:
                 await self.say(rid, BYPASS_MOVED if moved else BYPASS_OFF)
             return
-        if on and agent and (err := await self.record_on(rid, expect, binding=binding, offs=offs)):   # older code: "on"
+        err, solo_id = await self.add_consent(rid, expect, binding, offs) if on and agent else (None, None)
+        if err:                               # older code reads only an explicit "on"; solo_id: the 👍's switch event
             await self.say(rid, err)
             return
         if agent is None and old:             # an owner's agent is here, on code from before the task
@@ -127,7 +128,8 @@ class SoloRules(SoloCode):
         jobs[task_id] = {"room": rid, "agent": agent, "on": on, "by": sender, "at": now, "repo": repo}
         what = "let repo admins merge past" if on else "take the admin bypass Hagency added out of"
         await self.say(rid, f"{agent}: {what} GitHub's review rule on {repo}", agent, {"kind": solo_review.TASK_KIND,
-                       "task_id": task_id, "repo": repo, "on": on, "rulesets": ids, **({"binding": binding} if binding else {})})
+                       "task_id": task_id, "repo": repo, "on": on, "rulesets": ids, **({"binding": binding} if binding else {}),
+                       **({solo_review.SOLO_ID: solo_id} if on else {})})
 
     async def take_out(self, room: MatrixRoom, sender: str, state: dict) -> None:
         """Hagency's recorded bypass out again: by the owner's agent while it is still the room's repo, else said

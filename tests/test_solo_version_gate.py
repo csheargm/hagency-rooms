@@ -1,7 +1,7 @@
 """Solo steps whose safety checks landed after solo review itself go only to code that has them (GPT review of the
 whole-batch fixes): a solo merge (admin or not) needs code that re-reads the switch at the merge and refuses
 code-owner rules (code_report.SOLO_MERGE), adding the bypass needs code that refuses them (SOLO_ADD); taking the
-bypass out again works on any code that knows the task. Run: .venv/bin/python -m unittest tests.test_solo_version_gate"""
+bypass out again needs code that keeps it on record on a bare 404 (solo_ruleset; GPT review round 4). Run: .venv/bin/python -m unittest tests.test_solo_version_gate"""
 import unittest
 from unittest import mock
 
@@ -51,11 +51,13 @@ class Gate(Base):
         self.approved(False)
         self.assertIs(self.tasks("merge")[-1]["solo"], True)
 
-    def test_adding_the_bypass_needs_the_update_but_taking_it_out_doesnt(self):
+    def test_adding_or_taking_out_the_bypass_needs_the_update(self):
         self.codes["cx-codex-agent"] = OLD    # every agent of the owner's on the older code
-        self.run_(self.lp.ask_ruleset(self.room, CX, True, [], REPO))
-        self.assertEqual(self.tasks(solo_review.TASK_KIND), [])
-        self.assertIn("needs an update first", self.said[-1][0])
+        for on, ids in ((True, []), (False, [42])):   # GPT round 4: older removal code dropped it on a bare 404
+            self.run_(self.lp.ask_ruleset(self.room, CX, on, ids, REPO))
+            self.assertEqual(self.tasks(solo_review.TASK_KIND), [])
+            self.assertIn("needs an update first", self.said[-1][0])
+        self.codes["cx-codex-agent"] = NEW
         self.run_(self.lp.ask_ruleset(self.room, CX, False, [42], REPO))
         self.assertEqual(self.tasks(solo_review.TASK_KIND)[-1]["rulesets"], [42])
 

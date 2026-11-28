@@ -15,7 +15,7 @@ review rule as a repo admin (`gh pr merge --admin`).
 import asyncio
 import urllib.parse
 
-from adapters.agents.solo_bypass_write import NOT_FOUND, Unsure, path_status, read_actors, write_checked
+from adapters.agents.solo_bypass_write import NOT_FOUND, Unsure, read_actors, response_of, write_checked
 from common import github
 from common.github import GitHubError, run, run_json
 from common.solo_review import ADMIN_BYPASS, NO_BYPASS, TASK_KIND, UNSURE, checks_state, is_admin_bypass
@@ -30,6 +30,8 @@ SAFE_RULES = {"pull_request", "deletion", "non_fast_forward", "required_linear_h
 MERGE_STATES = ("BLOCKED", "CLEAN", "HAS_HOOKS")   # never BEHIND, DIRTY, UNSTABLE, UNKNOWN or DRAFT
 CHECK_WAIT_S, CHECK_POLL_S = 600, 20
 ROOM_STOPPED = "the room stopped, or solo review was switched off, while the checks ran"
+ADD_STOPPED = ("solo review was switched off (or on again), or the room's repo changed, since the 👍, so I left the "
+               "ruleset \"{name}\" as it was; a new 👍 is needed")
 BYPASS_TRIES = 3                                   # writes of the bypass list a concurrent change may undo
 RACED = ("someone else changed the bypass list of the ruleset \"{name}\" on {repo} while I updated it, {n} times; "
          "check its Bypass list on GitHub, then switch solo review off and on again")
@@ -66,10 +68,11 @@ async def review_rulesets(agent: str, repo: str) -> list[tuple[int, str]]:
     return sorted(found.items())
 
 
-async def _change_one(agent: str, repo: str, rid: int, on: bool) -> str:
+async def _change_one(agent: str, repo: str, rid: int, on: bool, still=None) -> str:
     """"changed", "already" or "gone" (nothing of Hagency's there to take out) for one ruleset; else ValueError. No
     ETag on rulesets, so each write is read back (nightly review): one undone meanwhile is tried again, bounded; one
-    landing between our read and our write (one round trip) can't be seen: ADR 0023 says so."""
+    landing between our read and our write (one round trip) can't be seen: ADR 0023 says so. still: the room read
+    once more right before each add (solo_review.add_allowed; GPT review round 4)."""
     name: object = rid
     for _ in range(BYPASS_TRIES):
         rs, actors = await read_actors(agent, repo, rid, on)
@@ -82,6 +85,8 @@ async def _change_one(agent: str, repo: str, rid: int, on: bool) -> str:
             raise ValueError(f"the ruleset \"{name}\" on {repo} also requires {', '.join(more)}, which a "
                              "bypass would skip too. Put the review rule in a ruleset of its own, then switch solo review "
                              "off and on again")
+        if on and callable(still) and not await still():
+            raise ValueError(ADD_STOPPED.format(name=name))
         if await write_checked(agent, repo, rid, name, actors, on):
             return "changed"                  # ours holds; a later change by someone else is theirs and stays
     raise ValueError(RACED.format(name=name, repo=repo, n=BYPASS_TRIES))
@@ -103,7 +108,7 @@ async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
         try:
             if source != "Repository":
                 raise ValueError(ORG_RULE.format(repo=repo))
-            if outcome := await _change_one(agent, repo, rid, on):
+            if outcome := await _change_one(agent, repo, rid, on, task.get("_still")):
                 done[outcome].append(rid)
         except (ValueError, GitHubError) as e:
             done[UNSURE] += [rid] if isinstance(e, Unsure) else []   # reported, never raised away
@@ -158,20 +163,26 @@ def required_checks_passed(rules: list[dict], rollup: object, classic: list[str]
     return all(name in ran and checks_state([ran[name]]) == "passed" for name in [*needed, *classic])
 
 
+NOT_PROTECTED, OK = "Branch not protected", 200   # GitHub's documented 404 message for a branch with no protection
 CLASSIC_EXTRA = {"required_signatures": "signed commits", "required_conversation_resolution": "resolved conversations",
                  "lock_branch": "a locked branch", "block_creations": "blocked creations"}
 
 
 async def classic_protection(agent: str, repo: str, branch: str) -> dict:
-    """The branch's classic protection ({} when it has none). Unreadable (not admin): ValueError."""
+    """The branch's classic protection ({} when it has none), from ONE response's status and body (GPT review round
+    4): none only on GitHub's 404 saying NOT_PROTECTED; any other 404 (one hiding what this credential can't see), a
+    200 that isn't an object, or no response: ValueError, and a person merges."""
     path = f"repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"
     try:
-        info = await run_json(["api", path], agent)
+        status, body = response_of(await run(["api", path, "--include"], agent))
     except GitHubError as e:
-        if await path_status(agent, path) == NOT_FOUND:   # GitHub's own 404, "Branch not protected": rulesets only;
-            return {}                                     # never words in an error (fails open otherwise; round 3)
+        status, body = response_of(e.stdout)
+        if status == NOT_FOUND and isinstance(body, dict) and body.get("message") == NOT_PROTECTED:
+            return {}
         raise ValueError(f"couldn't read {repo}'s branch protection, so a person merges ({str(e)[:120]})") from e
-    return info if isinstance(info, dict) else {}
+    if status != OK or not isinstance(body, dict):
+        raise ValueError(f"couldn't read {repo}'s branch protection (HTTP {status}), so a person merges")
+    return body
 
 
 def classic_checks(repo: str, prot: dict) -> list[str]:

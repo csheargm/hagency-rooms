@@ -131,7 +131,11 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   `solo`) goes only to code that re-reads the switch right before the merge and refuses code-owner and
   designated-reviewer rules (`code_report.TASK_SINCE["solo_merge"]`), and adding the bypass only to code that
   refuses those rules (`"solo_bypass_add"`); older code gets "needs an update first" and `@pm retry #N`.
-  Taking the bypass out again works on any code that knows the ruleset task. Another person's agent that is in
+  Round 4 (GPT review): the solo merge, adding the bypass and taking it out (`"solo_ruleset"`) all move to
+  `code_report.SOLO_FIXED`, a time just before the round-4 commit, so code without the round-3/4 agent-side checks
+  (the binding and switch-event check, the Matrix read after the final GitHub gate, a removal kept on a bare 404,
+  classic protection from one response) is held; like every gate here it is by commit time, not ancestry (above),
+  so it holds back honest older official code only. Another person's agent that is in
   the room but offline is waited for, never replaced by the builder's sibling, and a sibling's verdict doesn't
   count while one is here.
 - Readiness ("Check readiness"), the panel's Mode card and the pinned status read the same state, so a room
@@ -168,8 +172,13 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   stops a request before it is sent reports only that ruleset, keeping every other one's result (round 2) and @pm records it as added (GPT review: else it
   stayed on GitHub with no record, a later enable said "already" and switching off had nothing to take out).
   Switching off then takes it out; one that was never there comes back "gone", and only on GitHub's own 404
-  status for reading it (`solo_bypass_write.read_status`, round 3) from an account still the repo's admin: any
-  other failure keeps it on record. The ask itself is on disk
+  status for reading it (`solo_bypass_write.read_status`, round 3) from an account still the repo's admin whose
+  readable one-page list of the repo's rulesets lacks it (round 4: GitHub also answers 404 for a resource a
+  credential may not see, so a bare 404 is no proof): any other failure keeps it on record. Cost: a ruleset that
+  really is gone but whose listing can't be read stays on record, and each switch-off names it again until a
+  person checks it. Classic branch protection likewise counts as absent only on a 404 whose body says GitHub's
+  "Branch not protected", read with its status from one `gh api --include` response; an access-masked 404, a 200
+  whose body isn't an object, or no response leaves the merge to a person (round 4). The ask itself is on disk
   before the task goes out (`solo_jobs`), so an answer lost entirely is named at switch-off (`UNANSWERED`).
 - **A 👍 binds to the repo it was asked for.** The switch is written under the same lock as the room's binding
   (`room_state.binding_lock`, also held by `write_level` and `write_unbound`; GPT review: two locks let a rebind
@@ -184,7 +193,13 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   also ends any enable in flight, so nothing is lost with it. Round 3 (GPT review): the bypass 👍's binding event
   and off count are carried through dispatch (`ask_ruleset`), checked again after the agent is chosen and under
   the lock (`record_on`), and the task names the binding, which the agent checks itself before it writes
-  (`solo_review.task_repo`). Left: a rebind after the agent's own read and before its GitHub write (one Matrix
-  round trip) is not seen; what the agent added is still recorded or named by @pm (`on_solo_result`).
+  (`solo_review.task_repo`). Round 4 (GPT review): `record_on` checks the off count before its early return
+  (already recorded for the repo) too; after it, @pm reads the room once more and the add task names the switch's
+  own event id (`solo_review.SOLO_ID`), and right before each bypass write the agent reads binding, switch event,
+  repo and on/off from ONE Matrix snapshot (`solo_review.add_allowed`): an off and on again after the task went
+  out is a new switch event, so the old 👍 changes nothing (a new 👍 is asked). Any other write of the switch in
+  that time refuses the add as well (fail closed; the room is told a new 👍 is needed). Left: a change after the
+  agent's last snapshot and before GitHub acts on the write (one Matrix read plus the PUT) is not seen; what the
+  agent added is still recorded or named by @pm (`on_solo_result`).
 - **A ruleset answer counts after its owner left the room**, from the very agent it was asked of only
   (`awaited_solo`); before, it was dropped and the bypass it added went unrecorded.

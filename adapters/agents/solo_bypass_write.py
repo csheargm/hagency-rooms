@@ -22,6 +22,8 @@ STATUS_LINE = re.compile(r"\AHTTP/\S+ (\d{3})\b")   # the first line `gh api --i
 CLIENT_ERROR = range(400, 500)                        # GitHub refused the request: nothing was written
 REQUEST_TIMEOUT = 408                                 # ...except a timeout, which may have been half taken
 NOT_FOUND = 404                                       # a ruleset read GitHub itself answered "not there"
+NO_BODY = object()                                    # response_of: no JSON body came with the status
+LIST_PAGE = 100                                       # the repo's rulesets in one page; a full page can't prove absence
 
 
 class Unsure(ValueError):   # the bypass write may have landed, but whether it did couldn't be read (nightly review)
@@ -40,6 +42,16 @@ def http_status(e: GitHubError) -> int | None:
 def status_of(out: str) -> int | None:
     m = STATUS_LINE.match(out or "")
     return int(m.group(1)) if m else None
+
+
+def response_of(out: str) -> tuple[int | None, object]:
+    """(status, JSON body) of one `gh api --include` response: the status line, headers, a blank line, the body.
+    The body is NO_BODY when there is none or it isn't JSON."""
+    head, _, body = (out or "").replace("\r\n", "\n").partition("\n\n")
+    try:
+        return status_of(head), json.loads(body)
+    except ValueError:                        # (json.JSONDecodeError) the caller fails closed on NO_BODY
+        return status_of(head), NO_BODY
 
 
 def refused(e: GitHubError) -> bool:
@@ -86,28 +98,38 @@ async def _admin_of(agent: str, repo: str) -> bool:
     return isinstance(info, dict) and (info.get("permissions") or {}).get("admin") is True
 
 
+async def _listed_without(agent: str, repo: str, rid: int) -> bool:
+    """The repo's own rulesets are readable, all on one page, and `rid` isn't one of them: positive evidence it is
+    gone (GPT review round 4: a 404 alone may be GitHub hiding a ruleset this credential can't see)."""
+    try:
+        listed = await run_json(["api", f"repos/{repo}/rulesets?per_page={LIST_PAGE}&includes_parents=false"], agent)
+    except GitHubError:
+        return False                          # can't tell: the ruleset is kept on record, never dropped blind
+    if not isinstance(listed, list) or len(listed) >= LIST_PAGE:
+        return False
+    ids = [r.get("id") if isinstance(r, dict) else None for r in listed]
+    return all(isinstance(i, int) for i in ids) and rid not in ids
+
+
 async def read_status(agent: str, repo: str, rid: int) -> int | None:
-    """GitHub's own HTTP status for reading the ruleset."""
-    return await path_status(agent, f"repos/{repo}/rulesets/{rid}")
-
-
-async def path_status(agent: str, path: str) -> int | None:
-    """GitHub's own HTTP status for reading `path` (`gh api --include --silent`: the status line, no body);
+    """GitHub's own HTTP status for reading the ruleset (`gh api --include --silent`: the status line, no body);
     None when no response came (GPT review round 3: words like "404" in an error message never decide it)."""
     try:
-        return status_of(await run(["api", path, "--include", "--silent"], agent))
+        return status_of(await run(["api", f"repos/{repo}/rulesets/{rid}", "--include", "--silent"], agent))
     except GitHubError as e:
         return http_status(e)
 
 
 async def read_actors(agent: str, repo: str, rid: int, on: bool) -> tuple[dict | None, list[dict]]:
     """(the ruleset, its bypass list); (None, []) when it is gone and that is fine (taking ours out): only on
-    GitHub's own 404 for it, from an account still the repo's admin. Any other failure is raised, so the ruleset
-    stays on record (GPT review round 3: a transport error mentioning 404 dropped a bypass still there)."""
+    GitHub's own 404 for it, from an account still the repo's admin, whose readable list of the repo's rulesets
+    lacks it. Any other failure is raised, so the ruleset stays on record (GPT review round 3: a transport error
+    mentioning 404; round 4: a bare 404 may hide a ruleset that is still there)."""
     try:
         rs = await run_json(["api", f"repos/{repo}/rulesets/{rid}"], agent)
     except GitHubError:
-        if not on and await read_status(agent, repo, rid) == NOT_FOUND and await _admin_of(agent, repo):
+        if not on and await read_status(agent, repo, rid) == NOT_FOUND and await _admin_of(agent, repo) \
+                and await _listed_without(agent, repo, rid):
             return None, []                   # deleted (or another repo's): nothing left
         raise
     if not isinstance(rs, dict) or not isinstance(rs.get("bypass_actors"), list):   # shown to admins only
