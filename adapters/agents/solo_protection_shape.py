@@ -38,12 +38,17 @@ OWNER_REPO = 3                                   # "repos", owner, repo: GitHub 
 def same_resource(url: str, path: str) -> bool:
     """The body's url is exactly GitHub's API url for `path` (round 7: a suffix match let a fragment, or a branch
     differing only in case, through). Owner and repo compare without case; the branch and the rest exactly."""
-    u = urllib.parse.urlsplit(url)
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:                           # round 8: a url that won't parse is malformed, never a crash
+        return False
     if (u.scheme, u.netloc) != API_ORIGIN or u.query or u.fragment:
         return False
     got, want = u.path.lstrip("/").split("/", OWNER_REPO), path.split("/", OWNER_REPO)
+    # round 8: compare the decoded BYTES of "branches/<branch>/protection": a lossy text decode made bad bytes equal
+    # a real branch name holding U+FFFD
     return (len(got) == len(want) == OWNER_REPO + 1 and [p.lower() for p in got[:-1]] == [p.lower() for p in want[:-1]]
-            and urllib.parse.unquote(got[-1]) == urllib.parse.unquote(want[-1]))   # "branches/<branch>/protection"
+            and urllib.parse.unquote_to_bytes(got[-1]) == urllib.parse.unquote_to_bytes(want[-1]))
 
 
 def problem(prot: object, path: str = "") -> str | None:

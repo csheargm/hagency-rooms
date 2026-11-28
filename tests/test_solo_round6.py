@@ -2,6 +2,7 @@
 typing-sign cleanup that fails, each after work was already done."""
 import asyncio
 import unittest
+import urllib.parse
 from unittest import mock
 
 from adapters.agents import bridge_typing, solo_github, solo_protection_shape as shape, tasks
@@ -39,6 +40,13 @@ class Shape(unittest.TestCase):
                 self.assertEqual(shape.problem({**GOOD, "url": url}, PATH), "a url for something else")
 
 
+    def test_bad_bytes_never_equal_a_branch_holding_the_replacement_character(self):   # round 8
+        path = "repos/o/r/branches/" + urllib.parse.quote("a\ufffd", safe="") + "/protection"
+        bad = "https://api.github.com/repos/o/r/branches/a%FF/protection"
+        self.assertEqual(shape.problem({**GOOD, "url": bad}, path), "a url for something else")
+        self.assertIsNone(shape.problem({**GOOD, "url": "https://api.github.com/" + path}, path))
+
+
 class RoomUnreadStopsTheBatch(unittest.TestCase):
     def test_a_garbled_room_read_after_one_write_stops_there_and_keeps_it(self):   # round 7
         gh = FakeGitHub(extra_rules=[{"type": "pull_request", "ruleset_id": 43},
@@ -58,6 +66,28 @@ class RoomUnreadStopsTheBatch(unittest.TestCase):
         self.assertIn("couldn't read the room", out["error"])
         self.assertEqual(len(calls), 2)                    # never tried the third: no deadline per remaining ruleset
         self.assertEqual(len(gh.puts), 1)
+
+
+    def test_an_error_answer_from_matrix_also_stops_the_batch(self):   # round 8: was read as "off", batch went on
+        gh = FakeGitHub(extra_rules=[{"type": "pull_request", "ruleset_id": 43},
+                                     {"type": "pull_request", "ruleset_id": 44}])
+        gh.rulesets[44] = {**gh.rulesets[43], "id": 44}
+        client, calls = mock.Mock(), []
+
+        async def get_state(room_id):
+            calls.append(room_id)
+            return mock.Mock(name="RoomGetStateError")       # not a RoomGetStateResponse: an error answer
+        client.room_get_state = get_state
+        task = {"kind": solo_review.TASK_KIND, "repo": REPO, "on": True, "binding": "$b", solo_review.SOLO_ID: "$s"}
+        answers = iter([True])
+
+        async def still():
+            return next(answers, None) or await solo_review.add_allowed(client, "!r", task)
+        with gh.patch():
+            out = asyncio.run(tasks.handle("cx-agent", "codex", None, {**task, "_still": still}))
+        self.assertEqual(out["changed"], [42])
+        self.assertIn("couldn't read the room", out["error"])
+        self.assertEqual((len(calls), len(gh.puts)), (1, 1))   # stopped at the first unreadable room, not per ruleset
 
 
 class StalledRecheck(unittest.TestCase):

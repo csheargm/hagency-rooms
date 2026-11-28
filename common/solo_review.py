@@ -108,8 +108,9 @@ async def still_allowed(client: AsyncClient, room_id: str, repo: str | None) -> 
 async def add_allowed(client: AsyncClient, room_id: str, task: dict) -> bool:
     """Adding the bypass may still go ahead, from ONE read right before the write (GPT review round 4): solo review on
     for the task's repo, under the very binding and the very switch event the 👍 was taken under (an off and on
-    again, or A → B → A, since then is another event: a new 👍 is needed). A task without them: never."""
-    state = await read(client, room_id)
+    again, or A → B → A, since then is another event: a new 👍 is needed). A task without them: never. An unreadable
+    room raises StateUnreadable (round 8: read as "off", it looked like a switch and the batch went on)."""
+    state = await read(client, room_id, strict=True)
     return (live(state, state["bound"]) and state["bound"] == task.get("repo") and bool(task.get("binding"))
             and state["binding_id"] == task["binding"] and SOLO_ID in task and state[SOLO_ID] == task[SOLO_ID])
 

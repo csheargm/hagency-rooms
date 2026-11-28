@@ -22,6 +22,7 @@ from adapters.agents import solo_protection_shape
 from adapters.agents.solo_bypass_write import NOT_FOUND, Unsure, read_actors, response_of, write_checked
 from common import github
 from common.github import GitHubError, run, run_json
+from common.room_state import StateUnreadable
 from common.solo_review import ADMIN_BYPASS, NO_BYPASS, TASK_KIND, UNSURE, checks_state, is_admin_bypass
 
 ORG_RULE = "an organization ruleset requires the review on {repo}; an organization owner adds the bypass there"
@@ -111,7 +112,7 @@ async def _room_allows(still) -> bool:
     @pm can take them out again, without waiting out the deadline once per remaining ruleset."""
     try:
         return not callable(still) or await asyncio.wait_for(still(), ROOM_RECHECK_S)
-    except (*MATRIX_ERRORS, UnicodeDecodeError) as e:
+    except (*MATRIX_ERRORS, UnicodeDecodeError, StateUnreadable) as e:   # round 8: an error answer too
         raise RoomUnread(ROOM_UNREAD.format(why=str(e)[:120] or type(e).__name__)) from e
 
 
