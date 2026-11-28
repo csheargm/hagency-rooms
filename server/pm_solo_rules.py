@@ -50,10 +50,12 @@ class SoloRules(SoloCode):
 
     def awaited_solo(self, event) -> bool:
         """A ruleset answer @pm still waits for on disk (GPT review: one posted during a restart was dropped as
-        history, and the bypass it added was never recorded, so switching off left it on GitHub)."""
+        history, and the bypass it added was never recorded, so switching off left it on GitHub), from the agent it
+        was asked of: taken even after its owner left the room (nightly review: else that bypass went unrecorded)."""
         result = (getattr(event, "source", None) or {}).get("content", {}).get(github.RESULT_KEY)
-        return isinstance(result, dict) and result.get("kind") == solo_review.TASK_KIND and \
-            str(result.get("task_id")) in self.solo_jobs()
+        job = self.solo_jobs().get(str(result.get("task_id"))) if isinstance(result, dict) and \
+            result.get("kind") == solo_review.TASK_KIND else None
+        return bool(job) and job.get("agent") == getattr(event, "sender", None)
 
     async def on_early_solo(self, room: MatrixRoom, event) -> None:
         """listen_early: an awaited ruleset answer also in the first sync of a start without a hand-off, which

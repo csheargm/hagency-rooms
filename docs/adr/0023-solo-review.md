@@ -136,3 +136,20 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   count while one is here.
 - Readiness ("Check readiness"), the panel's Mode card and the pinned status read the same state, so a room
   that never set it shows solo review on; the readiness check counts a bypass only for the repo it checks.
+
+## Amendment 2026-11-28: nightly review of the solo merge
+
+- **A stale head is never merged past "up to date".** When a ruleset (`strict_required_status_checks_policy`)
+  or classic protection (`required_status_checks.strict`) requires the PR to be up to date with its base,
+  `admin_merge` asks GitHub's compare (`base...reviewed sha`) and refuses when `behind_by` is not 0: GitHub
+  reports `BLOCKED`, not `BEHIND`, while the review is also missing, so `mergeStateStatus` alone let it through.
+  The merge stays pinned with `--match-head-commit`. Left: the base can still move in the seconds between the
+  compare and the merge; GitHub has no "merge only if base is X" option for `gh pr merge`.
+- **The bypass list is read back after each write.** Rulesets have no ETag or conditional write, so the
+  read-modify-write of `bypass_actors` can't be made atomic. Each write is read back: if a concurrent change
+  undid ours, it is retried from a fresh read (`BYPASS_TRIES`), then refused plainly. Left: a change by someone
+  else that lands between our read and our write (one API round trip) is overwritten and can't be detected.
+- **A 👍 binds to the repo it was asked for**, also under the write lock: a rebind between the check and the
+  write switches nothing on (`write_solo(bound=...)`).
+- **A ruleset answer counts after its owner left the room**, from the very agent it was asked of only
+  (`awaited_solo`); before, it was dropped and the bypass it added went unrecorded.

@@ -57,6 +57,7 @@ class FakeGitHub:
         if args[:3] == ["api", "-X", "PUT"]:
             with open(args[args.index("--input") + 1]) as f:
                 self.puts.append((args[3], json.load(f)))
+            self.rulesets[int(args[3].rsplit("/", 1)[1])]["bypass_actors"] = list(self.puts[-1][1]["bypass_actors"])
         return ""
 
     def patch(self):

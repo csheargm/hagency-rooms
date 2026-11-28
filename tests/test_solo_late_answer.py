@@ -61,8 +61,9 @@ class LateAnswer(Base):
         event = SimpleNamespace(server_timestamp=1, event_id="$old", sender=CXA, source={"content": {
             github.RESULT_KEY: {"kind": solo_review.TASK_KIND, "task_id": "not-asked", "on": True, "changed": [7]}}})
         self.assertFalse(self.lp.awaited_solo(event))
-        self.assertTrue(self.lp.awaited_solo(SimpleNamespace(source={"content": {github.RESULT_KEY: {
-            "kind": solo_review.TASK_KIND, "task_id": self.job()["task_id"]}}})))
+        asked = {"content": {github.RESULT_KEY: {"kind": solo_review.TASK_KIND, "task_id": self.job()["task_id"]}}}
+        self.assertTrue(self.lp.awaited_solo(SimpleNamespace(source=asked, sender=self.job()["agent"])))
+        self.assertFalse(self.lp.awaited_solo(SimpleNamespace(source=asked, sender=CX)))   # only the agent asked
 
 
 if __name__ == "__main__":
