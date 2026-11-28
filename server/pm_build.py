@@ -141,7 +141,7 @@ class BuildOffer:
     def queue_build(self, room_id: str, person: str, link: dict, caps: dict) -> str:
         usage = self.build_usage()
         state, said, n = self.build_jobs().enqueue(person, link["id"], room_id, int(caps["TRIAL_BUILD_QUEUE"]),
-                                                   admit=lambda now: self.unavailable(now, link), charge=lambda: usage.take(link["id"]))
+                                                   admit=lambda now: self.unavailable(now, link), charge=lambda job_id: usage.take(link["id"], job_id))
         if state == trial_jobs.REFUSED:              # paused, or no repo, by the latest heartbeat (GPT review)
             return said
         if state == trial_jobs.OFF:                  # the worker stopped while the gate was checked (GPT review)
@@ -187,6 +187,7 @@ class BuildOffer:
     async def relay_builds_once(self) -> int:
         """Say every piece of news not said yet; how many were said."""
         jobs, said = self.build_jobs(), 0
+        self.settle_charges(jobs)
         for job_id, job, event in jobs.news():
             link = github_link.link_of(job.get("visitor") or "")
             allowance = self.build_allowance(job.get("visitor") or "")
@@ -202,6 +203,15 @@ class BuildOffer:
             jobs.told(job_id, event)
             said += 1
         return said
+
+    def settle_charges(self, jobs: trial_jobs.Jobs) -> None:
+        """Charges whose enqueue never committed its job are given back (GPT review round 2). The pending charges
+        are read before the jobs: an enqueue still holding the jobs lock has committed or failed by then."""
+        usage = self.build_usage()
+        pending = usage.pending_charges()
+        if pending:
+            for job_id in usage.settle_charges(pending, set(jobs.all())):
+                log.warning("trial build %s: charged but never queued; given back", job_id)
 
     def refund(self, jobs: trial_jobs.Jobs, job_id: str, job: dict) -> None:
         """Give the build back on the day it was charged: the usage first (once per job id, in one write), then

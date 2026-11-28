@@ -159,7 +159,18 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   doubled (nightly review). `Usage` changes a copy and keeps it only once it is on disk, so a failed write retried
   on the same object still gives back (GPT review). The worker prunes a finished job after 7 days only once @pm has
   told its end (and so refunded it); an untold one waits `trial_jobs.UNTOLD_KEEP_S` (90 days), so a refund is lost
-  only if @pm stays down that long. Each model call reserves a high estimate that covers the tool schemas and
+  only if @pm stays down that long. A refund's job-id marker is kept `trial_gate.REFUND_KEEP_S` (90 days plus a day of clock margin) from
+  the day of the refund, so it outlives every job that could replay it (GPT review round 2: kept 30 days from the
+  charge, an aged job whose mark failed could be refunded again after an unrelated refund pruned its marker).
+  Residual: markers written before this change carry the charge day, so a job that waited more than a day between
+  charge and finish could, for that one deploy window, lose its marker up to that many days early.
+  The charge at enqueue is written to the usage file (with the job id, as a pending charge) before the jobs file is
+  committed; the two are separate files, so this is not a transaction. Each relay round @pm reads the pending
+  charges, then the jobs: a pending charge whose job is present is dropped (the job carries it); one whose job is
+  missing is given back once (job-id marker). Residual: a pending charge older than `trial_gate.CHARGE_SURE_S`
+  (6 days, under the worker's 7-day prune) whose job is gone cannot be told from a pruned job and is dropped, not
+  given back (logged) - only if @pm stays down that long; and a damaged jobs file (read as empty) gives back every
+  charge still pending, whose jobs are lost with it. Each model call reserves a high estimate that covers the tool schemas and
   earlier tool calls' arguments, and is settled in the month `Budget.reserve` returns, read once with the write. The estimate is 1 token per 2 characters sent,
   plus the capped reply (`num_predict`): high for real text, not a strict bound for unusual text (e.g. random
   bytes tokenise worse), so `TRIAL_MONTHLY_TOKENS` can be passed by a fraction of one call at most.
