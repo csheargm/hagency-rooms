@@ -20,6 +20,7 @@ from pathlib import Path
 QUEUED, RUNNING, DONE, FAILED = "queued", "running", "done", "failed"
 HEARTBEAT_S = 90                     # older: the worker is down (or off), and builds aren't offered
 KEEP_S = 7 * 24 * 3600               # finished jobs are kept this long (the visitor's history)
+UNTOLD_KEEP_S = 90 * 24 * 3600       # one @pm never relayed (its refund too) waits this long (GPT review)
 BUSY, ALREADY, OFF, REFUSED = "busy", "already", "off", "refused"
 
 
@@ -145,9 +146,12 @@ class Jobs:
                 jobs[job_id]["told"] = [*(jobs[job_id].get("told") or []), event]
 
     def prune(self) -> None:
+        """Finished jobs older than KEEP_S, once @pm has told their end (it refunds first): a job whose news
+        is unsaid, @pm being down, keeps its pending refund until UNTOLD_KEEP_S."""
         with self._locked() as jobs:
             for j in [j for j, v in jobs.items() if v.get("state") in (DONE, FAILED)
-                      and self.clock() - float(v.get("finished") or 0) > KEEP_S]:
+                      and self.clock() - float(v.get("finished") or 0)
+                      > (KEEP_S if v["state"] in (v.get("told") or []) else UNTOLD_KEEP_S)]:
                 jobs.pop(j)
 
     def of(self, visitor: str) -> tuple[str, dict] | None:

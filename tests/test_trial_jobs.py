@@ -53,6 +53,7 @@ class Queue(unittest.TestCase):
         _, job_id, _ = self.add(1)
         self.jobs.claim()
         self.jobs.finish(job_id, tj.DONE, {})
+        self.jobs.told(job_id, tj.DONE)
         self.now[0] += tj.KEEP_S + 1
         self.jobs.prune()
         self.assertEqual(self.jobs.all(), {})
