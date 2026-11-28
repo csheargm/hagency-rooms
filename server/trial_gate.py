@@ -12,6 +12,7 @@ The caps come from the worker's heartbeat (trial_build_config.caps), so they liv
 The account's age: GitHub's public GET /user/<id> (no token), read once a day per account.
 """
 import asyncio
+import copy
 import datetime
 import json
 import os
@@ -77,10 +78,12 @@ class Usage:
             self.data = {}
 
     def _today(self) -> dict:
-        if self.data.get("day") != day(self.clock()):
-            self.data = {"day": day(self.clock()), "server": 0, "today": {}, "total": self.data.get("total") or {},
-                         "refunds": self.data.get("refunds") or {}}
-        return self.data
+        """A copy to change (GPT review): self.data is replaced only once that copy is on disk, so a failed
+        write leaves memory as the disk is and a retry on this same object does the change again."""
+        d, now = copy.deepcopy(self.data), day(self.clock())
+        if d.get("day") != now:
+            d = {"day": now, "server": 0, "today": {}, "total": d.get("total") or {}, "refunds": d.get("refunds") or {}}
+        return d
 
     def counts(self, github_id: int) -> tuple[int, int, int]:
         with self.lock:
@@ -104,7 +107,7 @@ class Usage:
                     where[key] = int(where[key]) - 1
             if charged_on == d["day"]:
                 d["server"] = max(0, int(d.get("server", 0)) - 1)
-            self._save(d)
+            self._publish(d)
 
     def take(self, github_id: int) -> str:
         """Count one build; the day it was counted on (kept with the job, for an exact refund)."""
@@ -113,8 +116,12 @@ class Usage:
             d["today"][key] = int(d["today"].get(key, 0)) + 1
             d["total"][key] = int(d["total"].get(key, 0)) + 1
             d["server"] = int(d.get("server", 0)) + 1
-            self._save(d)
+            self._publish(d)
             return d["day"]
+
+    def _publish(self, d: dict) -> None:
+        self._save(d)                     # raises on a failed write: self.data is left as the disk has it
+        self.data = d
 
     def _save(self, d: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -136,8 +136,11 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   (`trial_build.REFUNDED`: budget, no repo, paused, off, restart, sandbox, GitHub, model, a crash) is given back.
   The give-back is written first, keyed by job id in the same write as the counts (`trial_gate.Usage.give_back`),
   then the job is marked: a crash between the two is retried on the next relay round as a no-op, never lost or
-  doubled (nightly review). Each model call reserves a high estimate that covers the tool schemas and earlier tool
-  calls' arguments, and is settled in the month it was reserved in. The estimate is 1 token per 2 characters sent,
+  doubled (nightly review). `Usage` changes a copy and keeps it only once it is on disk, so a failed write retried
+  on the same object still gives back (GPT review). The worker prunes a finished job after 7 days only once @pm has
+  told its end (and so refunded it); an untold one waits `trial_jobs.UNTOLD_KEEP_S` (90 days), so a refund is lost
+  only if @pm stays down that long. Each model call reserves a high estimate that covers the tool schemas and
+  earlier tool calls' arguments, and is settled in the month `Budget.reserve` returns, read once with the write. The estimate is 1 token per 2 characters sent,
   plus the capped reply (`num_predict`): high for real text, not a strict bound for unusual text (e.g. random
   bytes tokenise worse), so `TRIAL_MONTHLY_TOKENS` can be passed by a fraction of one call at most.
   One build request per person every 20 s; a failed GitHub age lookup is cached 10 minutes (independent review).

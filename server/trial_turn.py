@@ -259,14 +259,15 @@ class Turns:
         and the used-up allowance was said already today). A request too big for what's left says so each time:
         a request too big for what's left says so each time (independent review), a used-up allowance once a day."""
         remote, now = identity.split(visitor)[1] != SERVER_NAME, time.time()
-        self.reserved_at = (trial_limits.day(now), trial_budget.month(now))   # one call at a time: one reservation
+        self.reserved_at = (trial_limits.day(now), None)   # one call at a time: one reservation
         if not self.usage.reserve_tokens(visitor, n, remote):
             if self.fits(visitor):
                 return TOO_BIG                    # a shorter one still fits: say so, every time
             return self.cap_words(visitor, trial_limits.TOKENS, time.time()) if self.usage.first_notice(visitor, trial_limits.TOKENS) else ""
-        if not self.budget.reserve(n):            # this answer could pass the month's token cap: not asked
+        if not (in_month := self.budget.reserve(n)):   # could pass the month's token cap: not asked
             self.usage.settle_tokens(visitor, n, 0, self.reserved_at[0])
             return TOO_BIG
+        self.reserved_at = (self.reserved_at[0], in_month)   # the month the budget counted it in (GPT review)
         return None
 
     def settle(self, visitor: str, reserved: float, used: float) -> None:
