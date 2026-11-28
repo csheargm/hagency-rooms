@@ -81,6 +81,7 @@ class TrialAgent(Turns):
         self.slot = model_slot.Slot(model_slot.lock_path(data_dir or trial_build_config.shared_dir()), model_slot.TALK)
         self.ask_model = ask
         self.history: dict = {}                                    # (room, visitor) → recent turns, in memory only
+        self.history_repo: dict = {}                               # (room, visitor) → the room's repo those turns were under
         self.answering: set = set()                                # visitors with an answer underway (trial_turn.py)
         self.told_busy: dict = {}                                  # visitor → when last told "still"/"busy"
         self.enrolling: dict = {}                                  # visitor → one enrolment at a time

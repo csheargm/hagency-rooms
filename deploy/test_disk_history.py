@@ -129,8 +129,18 @@ class Measure(unittest.TestCase):
                 mock.patch.object(Path, "exists", return_value=True):
             sizes, failed = dh.measure_areas()
         self.assertEqual((sizes["sandbox"], sizes["system"], sizes["Docker images"]), (None, None, 2 * GB))
-        self.assertEqual(failed, ["sandbox (timed out)", "system (du /usr: du: broken)",
-                                  "logs (du /var/log: du: vanished)"])
+        self.assertEqual(failed, ["sandbox (timed out)", "system (du /usr: exit 1, 1 error)",
+                                  "logs (du /var/log: exit 1, 1 error)"])
+
+    def test_a_failed_sandbox_scan_never_names_its_files(self):
+        """Nightly review: du's stderr names files under ~/sandbox; it went to the journal and the operator's chat."""
+        err = "du: cannot read directory '/home/ubuntu/sandbox/anna-secret-plan': Permission denied\ndu: x: gone\n"
+        with mock.patch.object(dh.subprocess, "run", return_value=mock.Mock(stdout="", stderr=err, returncode=1)), \
+                mock.patch.object(Path, "exists", return_value=True):
+            sizes, failed = dh.measure_areas()
+        self.assertIsNone(sizes["sandbox"])
+        self.assertEqual(failed[0], f"sandbox (du {dh.HOME / 'sandbox'}: exit 1, 2 errors)")
+        self.assertNotIn("secret", " ".join(failed))
 
     def test_record_saves_today_and_reports_problems_without_raising(self):
         with tempfile.TemporaryDirectory() as d, mock.patch("builtins.print"), \
@@ -144,10 +154,25 @@ class Measure(unittest.TestCase):
                 lines, problems = dh.record(MON, over=False)
             self.assertTrue(lines[0].startswith("Disk "))                    # the Monday note still goes out
             self.assertEqual(problems[-1], "Couldn't save the disk history: read-only")
-            with mock.patch.object(dh, "load", side_effect=OSError("a link")), mock.patch.object(dh, "save") as save:
+            with mock.patch.object(dh, "load_counted", side_effect=OSError("a link")), mock.patch.object(dh, "save") as save:
                 lines, problems = dh.record(MON, over=False)
             save.assert_not_called()                                        # a history it couldn't read is kept as is
             self.assertEqual((lines[0][:5], problems[-1]), ("Disk ", "Couldn't read the disk history: a link"))
+
+
+    def test_a_deeply_nested_row_is_skipped_and_counted_never_fatal(self):
+        """Nightly review: json.loads raises RecursionError (not ValueError) on deep nesting; the guard stopped."""
+        with tempfile.TemporaryDirectory() as d, mock.patch("builtins.print"), \
+                mock.patch.object(dh, "HISTORY", Path(d) / "state" / "h.jsonl"), \
+                mock.patch.object(dh, "measure_areas", return_value=({"sandbox": GB}, [])):
+            dh.save([entry(days_ago(MON, 1), 20, sandbox=1)], dh.HISTORY)
+            with dh.HISTORY.open("a") as f:
+                f.write("[" * 200_000 + "]" * 200_000 + "\n{not json\n\n")
+            self.assertEqual(dh.load_counted(dh.HISTORY), ([entry(days_ago(MON, 1), 20, sandbox=1)], 2))
+            lines, problems = dh.record(MON, over=False)
+            self.assertEqual(problems, ["Skipped 2 damaged rows of the disk history."])
+            self.assertTrue(lines[0].startswith("Disk "))
+            self.assertEqual(dh.load_counted(dh.HISTORY)[1], 0)              # the write dropped them
 
 
 class GuardDisk(unittest.TestCase):

@@ -16,7 +16,7 @@ TRIAL_QUEUE_WAIT_S, then is told the agent is busy (not counted). The plan's mon
 Ollama pauses every trial, said plainly to the visitor and logged for the operator. Before a PR is read
 and before the answer is posted, the visitor must still be in the room (and the room's repo unchanged).
 Mixed into trial_agent.TrialAgent (client, me, started_ms, visitors, rooms, usage, tiers, budget, slot,
-ask_model, history, answering, waiting, busy, eligible, sponsors, post).
+ask_model, history, history_repo, answering, waiting, busy, eligible, sponsors, post).
 """
 import asyncio
 import logging
@@ -228,10 +228,13 @@ class Turns:
 
     async def think(self, room_id: str, visitor: str, text: str) -> tuple:
         """The model's answer to `text`, with this visitor's recent turns here and a PR's diff if asked."""
-        repo = await self.repo(room_id)
+        repo, key = await self.repo(room_id), (room_id, visitor)
+        if self.history_repo.setdefault(key, repo) != repo:   # rebound (nightly review): what was said about the
+            self.history.pop(key, None)                       # old repo never goes to the model in this room again
+            self.history_repo[key] = repo
         n = trial_reads.pr_number(text, repo)
         # GPT review: never read GitHub (the App's quota, while holding the slot) for a question that can't fit anyway
-        bare = trial_model.messages(self.history.get((room_id, visitor), []), text, None)
+        bare = trial_model.messages(self.history.get(key, []), text, None)
         diff = await trial_reads.pr_diff(repo, n) if n and repo and self.still_here(room_id, visitor) and self.fits(visitor, bare) else None
         if diff and not await self.may_post(room_id, visitor, repo):   # left, or rebound, while GitHub answered
             self.usage.give_back(visitor)
@@ -239,7 +242,7 @@ class Turns:
         if not (self.eligible(visitor) and self.still_here(room_id, visitor)):   # GPT review: left, or no longer
             self.usage.give_back(visitor)          # eligible, while it waited for the slot: never sent
             return None, None, None
-        chat = trial_model.messages(self.history.get((room_id, visitor), []), text, diff)
+        chat = trial_model.messages(self.history.get(key, []), text, diff)
         model = trial_models.chosen((self.visitors.get(visitor) or {}).get("model"))
         weight = trial_models.weight(model)       # a bigger model's tokens count more against the month
         reserved = trial_model.high_estimate(chat, trial_limits.number("TRIAL_MAX_TOKENS")) * weight
