@@ -51,7 +51,7 @@ class FakeGitHub:
 
     async def run(self, args, agent=None, **kw):
         if args[1].endswith("/protection"):   # classic_protection: one response, status line and body
-            return protection_response(self.protection)
+            return protection_response(self.protection, path=args[1])
         if "--silent" in args and int(args[1].rsplit("/", 1)[1]) in self.missing:   # read_status: GitHub's own 404
             raise solo_github.GitHubError("gh: Not Found (HTTP 404)", "HTTP/2.0 404 Not Found\n")   # (else: "")
         self.ran.append(args)
@@ -174,10 +174,10 @@ class AdminMerge(unittest.TestCase):
 
     def test_a_check_classic_protection_requires_must_be_there(self):
         gh = FakeGitHub()
-        gh.protection = {"required_status_checks": {"contexts": ["deploy"]}}
+        gh.protection = {"required_status_checks": {"strict": False, "contexts": ["deploy"]}}
         with self.assertRaisesRegex(ValueError, "require hasn't passed"):
             self.merge(gh)
-        gh.protection["required_status_checks"] = {"checks": [{"context": "ci", "app_id": 15368}]}
+        gh.protection["required_status_checks"] = {"strict": False, "contexts": [], "checks": [{"context": "ci", "app_id": 15368}]}
         with self.assertRaisesRegex(ValueError, "one particular app"):
             self.merge(gh)
 

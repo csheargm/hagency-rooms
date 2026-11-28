@@ -98,13 +98,14 @@ async def _change_one(agent: str, repo: str, rid: int, on: bool, still=None) -> 
 
 MATRIX_ERRORS = (OSError, asyncio.TimeoutError, ClientError, LocalProtocolError)
 ROOM_UNREAD = "couldn't read the room right before the change ({why}), so I changed nothing more"
+ROOM_RECHECK_S = 30          # round 6: nio retries timeouts and rate limits without end; a stalled read is a refusal
 
 
 async def _room_allows(still) -> bool:
     """still() (None: True), with a Matrix read error turned into ValueError (GPT review round 5): ruleset() then
     refuses just this ruleset, and the ones already changed are still reported, so @pm can take them out again."""
     try:
-        return not callable(still) or await still()
+        return not callable(still) or await asyncio.wait_for(still(), ROOM_RECHECK_S)
     except MATRIX_ERRORS as e:
         raise ValueError(ROOM_UNREAD.format(why=str(e)[:120] or type(e).__name__)) from e
 
@@ -200,7 +201,7 @@ async def classic_protection(agent: str, repo: str, branch: str) -> dict:
         raise ValueError(f"couldn't read {repo}'s branch protection, so a person merges ({str(e)[:120]})") from e
     if status != OK or not isinstance(body, dict):
         raise ValueError(f"couldn't read {repo}'s branch protection (HTTP {status}), so a person merges")
-    return solo_protection_shape.checked(repo, body)
+    return solo_protection_shape.checked(repo, body, path)
 
 
 def classic_checks(repo: str, prot: dict) -> list[str]:

@@ -14,7 +14,7 @@ import markdown
 from nio import (AsyncClient, InviteMemberEvent, LoginResponse, MatrixRoom, MegolmEvent, ReactionEvent, RoomMessage,
                  RoomMessageAudio, RoomMessageText)
 
-from adapters.agents import agents, bridge_followup, room_context, tasks, workdirs
+from adapters.agents import agents, bridge_followup, bridge_typing, room_context, tasks, workdirs
 from adapters.agents.agent_stop import BridgeStop
 from adapters.agents.agent_update import BridgeUpdate
 from adapters.agents.bridge_custom import BridgeCustom
@@ -164,7 +164,7 @@ class Bridge(BridgeVoice, BridgeCustom, bridge_followup.BridgeFollowUp, BridgeSt
                     result = await tasks.handle(f"{self.owner}-agent", self.backend, base, task)
         finally:
             typing.cancel()
-            await self.client.room_typing(room_id, False)
+            await bridge_typing.typing_off(self.client, room_id)
         await self.send(room_id, result["line"], extra={github.RESULT_KEY: result}, source=github.linkify(result["line"], task.get("repo")))
 
     async def answer_locked(self, room: MatrixRoom, event: RoomMessageText, line: str, follow_up: str | None = None) -> None:
@@ -209,7 +209,7 @@ class Bridge(BridgeVoice, BridgeCustom, bridge_followup.BridgeFollowUp, BridgeSt
             reply = bridge_followup.NO_REPLY if follow_up else f"⚠️ {self.owner_name}'s agent ({self.backend}) failed: {room_safe(secret_safe(e))}"
         finally:
             typing.cancel()
-            await self.client.room_typing(room.room_id, False)
+            await bridge_typing.typing_off(self.client, room.room_id)
         if follow_up and bridge_followup.silent(reply):
             return                            # not an answer to my question: nothing is posted
         sent = await self.send(room.room_id, secret_safe(reply, self.client.access_token)[:MAX_REPLY_CHARS], reply_to=event)

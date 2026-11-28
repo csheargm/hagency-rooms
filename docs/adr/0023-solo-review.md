@@ -188,7 +188,10 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   reads of the right type (`required_status_checks` an object whose `contexts` are names and whose `checks` each
   name a `context`, every enabled flag an `{"enabled": bool}`); `{}`, a `{"message": ...}` or `checks: [null]`
   once read as "nothing required", and now leave the merge to a person. This checks shape, not truth: a
-  well-formed object that leaves a rule out is still believed. The ask itself is on disk
+  well-formed object that leaves a rule out is still believed. Round 6: the `url` must name the very branch asked
+  about, an error envelope (`message`) is refused, and a status-check rule needs its documented `strict` and
+  `contexts`. The agent's room recheck before each change has a 30 s deadline (nio retries without end), and
+  clearing the typing sign is best effort with its own deadline, so a partial result is always sent. The ask itself is on disk
   before the task goes out (`solo_jobs`), so an answer lost entirely is named at switch-off (`UNANSWERED`).
 - **A 👍 binds to the repo it was asked for.** The switch is written under the same lock as the room's binding
   (`room_state.binding_lock`, also held by `write_level` and `write_unbound`; GPT review: two locks let a rebind

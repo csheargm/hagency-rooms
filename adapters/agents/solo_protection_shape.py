@@ -24,15 +24,20 @@ def _status_checks_problem(req: object) -> str | None:
         return "required_status_checks.contexts isn't a list of names"
     if not isinstance(checks, list) or not all(_check_entry(c) for c in checks):
         return "required_status_checks.checks isn't a list of checks"
-    if "strict" in req and not isinstance(req["strict"], bool):
-        return "required_status_checks.strict isn't true or false"
+    if not isinstance(req.get("strict"), bool) or "contexts" not in req:   # round 6: documented fields, not optional
+        return "required_status_checks has no strict or contexts"
     return None
 
 
-def problem(prot: object) -> str | None:
-    """What is wrong with a 200 body for classic protection, or None when it has the shape the merge gate reads."""
+def problem(prot: object, path: str = "") -> str | None:
+    """What is wrong with a 200 body for classic protection, or None when it has the shape the merge gate reads.
+    path: the API path asked for; the body's url must name that very resource (round 6: any string once passed)."""
     if not isinstance(prot, dict) or not isinstance(prot.get("url"), str):
         return "no protection url"
+    if "message" in prot:                                    # an error envelope, never a protection object
+        return "an error message"
+    if path and not prot["url"].lower().endswith("/" + path.lower()):
+        return "a url for something else"
     if "required_status_checks" in prot and (why := _status_checks_problem(prot["required_status_checks"])):
         return why
     for key in FLAGS:
@@ -46,8 +51,8 @@ def problem(prot: object) -> str | None:
     return None
 
 
-def checked(repo: str, prot: object) -> dict:
-    """prot when it is a real protection object; else ValueError, and a person merges."""
-    if why := problem(prot):
+def checked(repo: str, prot: object, path: str = "") -> dict:
+    """prot when it is a real protection object for `path`; else ValueError, and a person merges."""
+    if why := problem(prot, path):
         raise ValueError(MALFORMED.format(repo=repo, why=why))
     return prot

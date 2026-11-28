@@ -16,13 +16,13 @@ PROT_URL = f"https://api.github.com/{PATH}"
 MASKED = 'HTTP/2.0 404 Not Found\r\n\r\n{"message": "Not Found", "documentation_url": "https://docs.github.com"}'
 
 
-def protection_response(prot, raw=False):
+def protection_response(prot, raw=False, path=PATH):
     """What `gh api PATH --include` gives for classic protection `prot` (None: GitHub's "Branch not protected"),
     with the "url" every real protection object carries; raw: the body exactly as given."""
     if prot is None:
         raise GitHubError("gh: Branch not protected (HTTP 404)", NOT_PROTECTED)
     return "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + json.dumps(
-        prot if raw or not isinstance(prot, dict) else {"url": PROT_URL, **prot})
+        prot if raw or not isinstance(prot, dict) else {"url": f"https://api.github.com/{path}", **prot})
 
 
 def fakes(out: str, fails: bool):
@@ -69,7 +69,7 @@ class ClassicStatus(unittest.TestCase):
                 self.read("HTTP/2.0 200 OK\r\n\r\n" + body, fails=False)
 
     def test_a_protection_object_is_read_from_the_same_response(self):
-        prot = {"required_status_checks": {"contexts": ["ci"]}}
+        prot = {"required_status_checks": {"strict": False, "contexts": ["ci"]}}
         self.assertEqual(self.read(protection_response(prot), fails=False), {"url": PROT_URL, **prot})
 
 
