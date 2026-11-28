@@ -80,6 +80,8 @@ class SoloCode:
         bound = state["bound"]
         if repo and bound != repo or binding and state["binding_id"] != binding:
             return REPO_CHANGED
+        if offs is not None and self.solo_offs(rid) != offs:   # GPT review round 4: also before the early return
+            return OFF_MEANWHILE
         if not confirm and not solo_review.live(state, bound):
             return NOT_ON
         if state["repo"] == bound and not confirm:
@@ -88,6 +90,22 @@ class SoloCode:
         err, before = await self.write_solo(rid, True if confirm else None, repo=bound, for_repo=bound,
                                             for_binding=binding, offs=offs)
         return err or (None if confirm or before["on"] else NOT_ON)   # switched off meanwhile: kept off, nothing sent
+
+    async def add_consent(self, rid: str, repo: str, binding: str | None, offs: int | None) -> tuple[str | None, object]:
+        """Before the bypass task goes out: record_on, then ONE read after it, giving the switch's own event id the
+        👍 now stands for (solo_review.add_allowed: the agent refuses once it is another event, e.g. an off and on
+        again after the task went out; GPT review round 4). (the line to say, None) or (None, that id)."""
+        if err := await self.record_on(rid, repo, binding=binding, offs=offs):
+            return err, None
+        try:
+            state = await solo_review.read(self.client, rid, strict=True)
+        except room_state.StateUnreadable:
+            return UNREADABLE, None
+        if state["bound"] != repo or binding and state["binding_id"] != binding:
+            return REPO_CHANGED, None
+        if not solo_review.live(state, repo) or offs is not None and self.solo_offs(rid) != offs:
+            return OFF_MEANWHILE, None
+        return None, state[solo_review.SOLO_ID]
 
     async def review_again(self, room_id: str, key: str, item: dict, why: str) -> None:
         """A fresh review by the item's reviewer (after fixes, or the PR moved); a solo one only to code that does

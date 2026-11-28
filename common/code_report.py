@@ -34,9 +34,12 @@ SOLO_STEP = "solo_step"               # not a task kind: a solo check or admin m
 # By commit time, not ancestry: a compatibility guard for honest older code, never a boundary against a fork (its
 # report is its own). Accepted in docs/adr/0023-solo-review.md ("Agents on older code"; GPT whole-batch review).
 SOLO_MERGE, SOLO_ADD = "solo_merge", "solo_bypass_add"   # not task kinds: a solo merge (admin or not), adding the bypass
-# 1795812792: the last agent-side fix they need (code-owner and designated-reviewer refusals, the switch re-read at
-# the merge: GPT whole-batch review); older code would waive those rules or merge after a switch-off.
-TASK_SINCE = {"solo_ruleset": 1795804541, SOLO_STEP: 1795804541, SOLO_MERGE: 1795812792, SOLO_ADD: 1795812792}
+# SOLO_FIXED: a time just before the GPT round-4 commit (g4/solo), so every commit carrying it (and its own
+# binding, switch-event and room re-checks, the final Matrix snapshot before --admin, removal kept on an ambiguous 404,
+# classic protection read in one response) reports a time at or after it; fc95295 and older are held ("needs an
+# update first"). Older code would add a bypass under a stale 👍, merge after a stop, or drop a bypass still there.
+SOLO_FIXED = 1795899127
+TASK_SINCE = {"solo_ruleset": SOLO_FIXED, SOLO_STEP: 1795804541, SOLO_MERGE: SOLO_FIXED, SOLO_ADD: SOLO_FIXED}
 NONE = object()                               # "number" left out (older agents), unlike a present null (GPT review)
 log = logging.getLogger("bridge")
 
