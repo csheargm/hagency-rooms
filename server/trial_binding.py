@@ -47,6 +47,6 @@ class Bound:
         """The binding first (an await), then membership, so a leave during the read still counts. `ref` None:
         the answer used nothing of the room's repo, so only membership matters."""
         if ref is not None and await self.binding(room_id) != ref:
-            log.warning("not posting an answer in %s: its repo binding changed meanwhile", room_id)
+            log.warning("not answering in %s: its repo binding changed meanwhile", room_id)
             return False
         return self.still_here(room_id, visitor)    # they left meanwhile: nothing goes to that room

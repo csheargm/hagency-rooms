@@ -100,7 +100,10 @@ async def binding_ref(client: AsyncClient, room_id: str) -> tuple[str | None, st
     if not isinstance(r, RoomGetStateResponse):
         raise StateUnreadable(f"couldn't read {room_id}'s state: {r}")
     ev = binding_event(r.events, pm_id(client)) or {}
-    return repo_in(ev.get("content") or {}), ev.get("event_id")
+    repo, event_id = repo_in(ev.get("content") or {}), ev.get("event_id")
+    if repo and not event_id:            # A → B → A would look unchanged: not a binding we can tell apart (GPT review)
+        raise StateUnreadable(f"{room_id}'s binding to {repo} has no event id")
+    return repo, event_id
 
 
 async def binding_of(client: AsyncClient, room_id: str, strict: bool = False) -> tuple[str | None, bool]:

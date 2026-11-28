@@ -175,13 +175,14 @@ class Turns(trial_binding.Bound):
             if self.usage.first_notice(visitor, "ineligible"):   # e.g. this server stopped serving other servers' people
                 await self.post(room_id, NOT_FOR_YOU)
             return
+        ref = await self.binding(room_id)     # captured when the question is taken, before the wait (GPT review)
         try:
             await asyncio.wait_for(self.slot.acquire(), max(1.0, trial_budget.setting_or("TRIAL_QUEUE_WAIT_S", QUEUE_WAIT_S)))
         except asyncio.TimeoutError:
             self.say_once(room_id, visitor, BUSY)   # not counted: nothing was asked of the model
             return
         try:
-            reply, ref, turn = await self.in_slot(room_id, visitor, text, now)
+            reply, ref, turn = await self.in_slot(room_id, visitor, text, now, ref)
         finally:
             self.slot.release()
         if reply and await self.may_post(room_id, visitor, ref):   # still the binding it was asked under
@@ -197,8 +198,8 @@ class Turns(trial_binding.Bound):
     def notice(self, visitor: str, stop: str, words: str) -> tuple[str | None, None, None]:
         return (words if self.usage.first_notice(visitor, stop) else None), None, None
 
-    async def in_slot(self, room_id: str, visitor: str, text: str, now: float) -> tuple:
-        """Holding the one model slot: the budget, the caps, then the model;
+    async def in_slot(self, room_id: str, visitor: str, text: str, now: float, ref: tuple | None) -> tuple:
+        """Holding the one model slot, for a question taken under binding `ref`: the budget, the caps, then the model;
         (what to post, the binding it was asked under, the turn to remember once posted)."""
         if stop := await self.budget.stopped():
             return self.notice(visitor, stop, self.stop_words(stop))
@@ -206,7 +207,7 @@ class Turns(trial_binding.Bound):
             return self.notice(visitor, cap, self.cap_words(visitor, cap, now))
         await self.typing(room_id, True)
         try:
-            return await self.think(room_id, visitor, text)
+            return await self.think(room_id, visitor, text, ref)
         except trial_model.TrialLimited as e:
             self.budget.pause(e.retry_after or trial_budget.setting("TRIAL_PAUSE_S"), f"Ollama answered {e.status}")
             return self.stop_words(trial_budget.PAUSED), None, None
@@ -215,19 +216,19 @@ class Turns(trial_binding.Bound):
         finally:
             await self.typing(room_id, False)
 
-    async def think(self, room_id: str, visitor: str, text: str) -> tuple:
-        """The model's answer to `text`, with this visitor's recent turns here and a PR's diff if asked."""
-        ref = await self.binding(room_id)          # this turn's binding, carried to the post (GPT review)
+    async def think(self, room_id: str, visitor: str, text: str, ref: tuple | None) -> tuple:
+        """The model's answer to `text`, with this visitor's recent turns here and a PR's diff if asked. `ref` is
+        checked again after the slot wait, before GitHub or the model (GPT review: a rebind while queued)."""
+        if not await self.still_asked(room_id, visitor, ref):   # left, rebound or no longer eligible while queued
+            self.usage.give_back(visitor)          # never sent: not counted
+            return None, None, None
         repo, earlier = (ref or (None, None))[0], self.turns_under((room_id, visitor), ref)
         n = trial_reads.pr_number(text, repo)
         # GPT review: never read GitHub (the App's quota, while holding the slot) for a question that can't fit anyway
         bare = trial_model.messages(earlier, text, None)
-        diff = await trial_reads.pr_diff(repo, n) if n and repo and self.still_here(room_id, visitor) and self.fits(visitor, bare) else None
-        if diff and not await self.may_post(room_id, visitor, ref):   # left, or rebound, while GitHub answered
+        diff = await trial_reads.pr_diff(repo, n) if n and repo and self.fits(visitor, bare) else None
+        if diff and not await self.still_asked(room_id, visitor, ref):   # left, or rebound, while GitHub answered
             self.usage.give_back(visitor)
-            return None, None, None
-        if not (self.eligible(visitor) and self.still_here(room_id, visitor)):   # GPT review: left, or no longer
-            self.usage.give_back(visitor)          # eligible, while it waited for the slot: never sent
             return None, None, None
         chat = trial_model.messages(earlier, text, diff)
         model = trial_models.chosen((self.visitors.get(visitor) or {}).get("model"))
@@ -240,6 +241,10 @@ class Turns(trial_binding.Bound):
                                                           model=model)
         turn = [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
         return f"{reply}\n\n— Server agent · {model}", ref, turn   # every reply names its model
+
+    async def still_asked(self, room_id: str, visitor: str, ref: tuple | None) -> bool:
+        """Still eligible, still here, and the room still under the binding the question was taken under."""
+        return self.eligible(visitor) and await self.may_post(room_id, visitor, ref)
 
     def reserve(self, visitor: str, n: float) -> str | None:
         """Reserve `n` of the visitor's day and of the month; None when both fit, else what to say ("": refused,

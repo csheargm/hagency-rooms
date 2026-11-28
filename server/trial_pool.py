@@ -35,7 +35,9 @@ class Pool:
         return dict(self.state.get(repo) or {})
 
     def mine(self, github_id: int) -> str | None:
-        for repo in self.repos:
+        """Their leased repo that has work: an empty one is passed over whoever holds it (GPT review), its lease
+        kept so the visitor's open PR there is never recycled."""
+        for repo in filter(self.has_work, self.repos):
             e = self.entry(repo)
             if e.get("github_id") == github_id and self.clock() - float(e.get("since") or 0) < self.lease_s:
                 return repo
@@ -128,10 +130,13 @@ class Pool:
         return repo not in self.empty or self.clock() - self.empty[repo] >= EMPTY_RECHECK_S
 
     def emptied(self, repo: str) -> None:
-        """`repo` has no seeded issue: released, and passed over by leases and the heartbeat for a while, so one
-        empty repo never starves the rest of the pool (GPT review: the next request leased it again)."""
+        """`repo` has no seeded issue: passed over by leases and the heartbeat for a while, so one empty repo never
+        starves the rest of the pool (GPT review: the next request leased it again). Released only when its lease
+        opened no PR: one that did keeps it, since recycling would close a PR the visitor may still have open
+        (GPT review); ended() frees it once those PRs are closed."""
         self.empty[repo] = self.clock()
-        self.release(repo)
+        if not self.entry(repo).get("prs"):
+            self.release(repo)
 
     def opened(self, repo: str, number: int) -> None:
         e = self.entry(repo)

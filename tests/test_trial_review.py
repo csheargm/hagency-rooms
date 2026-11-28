@@ -53,8 +53,8 @@ class StaleRooms(Base):
     def test_a_pr_answer_isnt_posted_once_the_rooms_repo_changed(self):
         self.enrol()
         a, b = ("acme/app", "$bind"), ("other/repo", "$bind2")
-        for repos, asked in (([a, b], 0),                                      # rebound while GitHub answered
-                             ([a, a, b], 1)):                                  # rebound while the model answered
+        for repos, asked in (([a, a, b], 0),                                   # rebound while GitHub answered
+                             ([a, a, a, b], 1)):                               # rebound while the model answered
             seq = iter(repos)
             self.asked.clear()
             with mock.patch.object(trial_turn.trial_binding.room_state, "binding_ref", mock.AsyncMock(side_effect=lambda *a: next(seq))), \

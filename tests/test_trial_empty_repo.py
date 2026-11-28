@@ -7,12 +7,14 @@ import unittest
 from pathlib import Path
 
 from server import trial_build
+from server import trial_gate
 from server import trial_github
 from server import trial_jobs
 from server import trial_pool
 from server import trial_worker
 from tests import trial_build_kit as kit
 from tests.fake_trial_github import FakeTrialGitHub
+from tests.test_trial_build_flow import BuildFlowBase
 
 SECOND = "hagency-trials/demo-2"
 
@@ -76,6 +78,45 @@ class EmptyRepo(unittest.TestCase):
         self.assertEqual(job["outcome"]["why"], "no_issue")
         self.assertIn("no_issue", trial_build.REFUNDED)                   # the operator's doing, not the visitor's
         self.assertEqual(asyncio.run(d.pool.status(d.gh)), (0, []))
+
+    def test_an_emptied_repo_keeps_a_lease_with_an_open_pr_and_never_recycles_it(self):
+        d = self.two_repos()
+        d.fake.issues[kit.REPO] = [dict(i) for i in d.fake.issues[SECOND]]   # the first repo has work at first
+        first = self.run_one(d)
+        self.assertEqual(first["outcome"]["repo"], kit.REPO)
+        pr = first["outcome"]["pr"]
+        d.fake.issues[kit.REPO] = []                                      # its last seeded issue is closed
+        d.ask_build = kit.scripted(*kit.FIX)                              # a fresh builder for the second build
+        again = self.run_one(d)
+        self.assertEqual(again["outcome"]["repo"], SECOND)                # their next build goes elsewhere
+        self.assertEqual(d.pool.entry(kit.REPO)["github_id"], 777)        # but the lease holding their PR is kept
+        self.now[0] += trial_pool.EMPTY_RECHECK_S                         # looked at again; someone else asks
+        d.fake.issues[kit.REPO] = [{"number": 2, "title": "t", "body": "b", "labels": [{"name": "agent-ok"}]}]
+        with self.assertRaises(trial_pool.NoRepoFree):
+            asyncio.run(d.pool.lease(d.gh, 888))
+        self.assertEqual(d.fake.pulls[pr]["state"], "open")               # never closed by a recycle
+        self.assertFalse([r for r in d.fake.requests if r[0] == "DELETE" and "/git/refs/" in r[1]])   # nor its branch
+
+    def test_an_emptied_repo_whose_lease_opened_nothing_is_released(self):
+        d = self.two_repos()
+        d.pool.state[kit.REPO] = {"template": "t", "github_id": 777, "since": self.now[0], "prs": []}
+        d.pool.emptied(kit.REPO)
+        self.assertEqual(d.pool.entry(kit.REPO)["since"], 0.0)
+        self.assertIsNone(d.pool.mine(777))                               # and never handed back while empty
+
+
+class NoIssueIsGivenBack(BuildFlowBase):
+    """Every repo empty: the visitor is told why and the build is given back in the usage on disk."""
+    def test_no_issue_is_relayed_and_refunded_on_disk(self):
+        self.worker.fake.issues[kit.REPO] = []
+        self.click()
+        self.work_and_relay()
+        (job,) = self.worker.jobs.all().values()
+        self.assertEqual(job["outcome"]["why"], "no_issue")
+        self.assertTrue(job.get("refunded"))
+        self.assertEqual(trial_gate.Usage(self.folder / "usage.json").counts(777)[:2], (0, 0))
+        self.assertIn(trial_build.WHY["no_issue"], self.dm()[-1])
+        self.assertIn("3 builds left today", self.dm()[-1])
 
 
 if __name__ == "__main__":
