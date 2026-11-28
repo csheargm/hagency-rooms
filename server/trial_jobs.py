@@ -76,8 +76,10 @@ class Jobs:
                 charge=None) -> tuple[str, str | None, int]:
         """(QUEUED | ALREADY | BUSY | OFF | REFUSED, job id or REFUSED's reason, position): one job at a time per
         visitor; at most `limit` waiting. All under the lock the worker's shut() takes, against the latest
-        heartbeat: OFF when it went; `admit(caps)` → a reason refuses (paused, no repo); `charge()` → what it
-        was charged as (kept with the job, so a refund is exact), only for a job really queued (GPT review)."""
+        heartbeat: OFF when it went; `admit(caps)` → a reason refuses (paused, no repo); `charge(job id)` →
+        what it was charged as (kept with the job, so a refund is exact), only for a job really queued (GPT
+        review). The charge is saved before this jobs file: a failed write here leaves it pending under the job
+        id, given back by @pm (trial_gate.Usage.settle_charges) since no job carries it."""
         with self._locked() as jobs:
             caps = self.alive()
             if caps is None:
@@ -91,7 +93,7 @@ class Jobs:
                 return BUSY, None, 0
             job_id = secrets.token_hex(4)
             jobs[job_id] = {"visitor": visitor, "github_id": github_id, "dm": dm, "state": QUEUED,
-                            "created": self.clock(), "told": [QUEUED], "charged": charge() if charge else None}
+                            "created": self.clock(), "told": [QUEUED], "charged": charge(job_id) if charge else None}
             return QUEUED, job_id, self._position(jobs, job_id)
 
     def claim(self) -> tuple[str, dict] | None:

@@ -182,7 +182,7 @@ class GPTOnTheFixes(BuildBase):
 
     def test_a_refund_is_once_and_only_for_a_charged_job(self):
         jobs = self.jobs()
-        _, charged, _ = jobs.enqueue("@a:s", 1, "!a", 5, charge=lambda: "2026-11-27")
+        _, charged, _ = jobs.enqueue("@a:s", 1, "!a", 5, charge=lambda _job: "2026-11-27")
         _, free, _ = jobs.enqueue("@b:s", 2, "!b", 5)
         self.assertEqual(jobs.mark_refunded(charged), "2026-11-27")
         self.assertIsNone(jobs.mark_refunded(charged))
@@ -202,7 +202,7 @@ class GPTOnTheFixes(BuildBase):
         jobs.beat({**kit.CAPS, "paused": "budget"})
         charged = []
         state, why, _ = jobs.enqueue("@a:s", 1, "!a", 5, admit=lambda caps: pm_build.BuildOffer.unavailable(caps, {"id": 1}),
-                                     charge=lambda: charged.append(1))
+                                     charge=lambda _job: charged.append(1))
         self.assertEqual((state, why, charged), (trial_jobs.REFUSED, pm_build.PAUSED, []))
 
     def test_the_heartbeat_keeps_its_pause_and_pool_during_a_build(self):

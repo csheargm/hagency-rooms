@@ -15,6 +15,7 @@ import asyncio
 import copy
 import datetime
 import json
+import logging
 import os
 import threading
 import time
@@ -25,6 +26,9 @@ from pathlib import Path
 from common import github_app
 from common import identity
 from common.bridge_config import ROOT, SERVER_NAME
+from server import trial_jobs
+
+log = logging.getLogger("loop")
 
 USAGE_FILE = ROOT / "data" / "trial-build-usage.json"
 AGE_CACHE_S = 24 * 3600
@@ -37,7 +41,12 @@ TOO_NEW = "Builds need a GitHub account at least {days} days old; yours is {age}
 PER_DAY = "You've used today's {n} server agent builds. They come back at 00:00 UTC."
 TOTAL = "You've used all {n} of your server agent builds. To keep building, use your own agent (type \"bring my own\")."
 SERVER = "This server has used all of today's server agent builds. Please try again tomorrow (after 00:00 UTC)."
-REFUND_KEEP_DAYS = 30                 # refunded job ids are kept this long: a retried refund is a no-op
+CLOCK_MARGIN_S = 24 * 3600            # @pm's and the worker's clocks, and markers kept by whole UTC days
+# a refund marker is kept this long after the refund: past every job that could replay it (GPT review round 2:
+# kept 30 days from the charge, an untold job kept 90 days could be refunded twice)
+REFUND_KEEP_S = trial_jobs.UNTOLD_KEEP_S + CLOCK_MARGIN_S
+# a charge whose job is missing within this long of it was never committed (the worker prunes none sooner)
+CHARGE_SURE_S = trial_jobs.KEEP_S - CLOCK_MARGIN_S
 _ages: dict[int, tuple[float, float | None]] = {}     # github id → (read at, created at)
 
 
@@ -82,7 +91,8 @@ class Usage:
         write leaves memory as the disk is and a retry on this same object does the change again."""
         d, now = copy.deepcopy(self.data), day(self.clock())
         if d.get("day") != now:
-            d = {"day": now, "server": 0, "today": {}, "total": d.get("total") or {}, "refunds": d.get("refunds") or {}}
+            d = {"day": now, "server": 0, "today": {}, "total": d.get("total") or {},
+                 "refunds": d.get("refunds") or {}, "charges": d.get("charges") or {}}
         return d
 
     def counts(self, github_id: int) -> tuple[int, int, int]:
@@ -95,24 +105,58 @@ class Usage:
         the day only if it was charged today (a refund never lowers a later day's count). Once per job, in the
         same write as the counts: a refund retried after a crash (pm_build.refund) gives nothing back twice."""
         with self.lock:
-            d, key = self._today(), str(github_id)
-            refunds = d.setdefault("refunds", {})
-            if job_id in refunds:
+            d = self._today()
+            if job_id in (d.get("refunds") or {}):
                 return
-            cutoff = day(self.clock() - REFUND_KEEP_DAYS * 86400)
-            d["refunds"] = refunds = {j: on for j, on in refunds.items() if str(on) >= cutoff}
-            refunds[job_id] = charged_on
-            for where in (d["total"], *((d["today"],) if charged_on == d["day"] else ())):
-                if int(where.get(key, 0)) > 0:
-                    where[key] = int(where[key]) - 1
-            if charged_on == d["day"]:
-                d["server"] = max(0, int(d.get("server", 0)) - 1)
+            self._give(d, str(github_id), charged_on, job_id)
             self._publish(d)
 
-    def take(self, github_id: int) -> str:
-        """Count one build; the day it was counted on (kept with the job, for an exact refund)."""
+    def _give(self, d: dict, key: str, charged_on: str, job_id: str) -> None:
+        """One give-back into `d`, marked by job id on the day it was given (kept REFUND_KEEP_S from then)."""
+        cutoff = day(self.clock() - REFUND_KEEP_S)
+        refunds = {j: on for j, on in (d.get("refunds") or {}).items() if str(on) >= cutoff}
+        refunds[job_id] = d["day"]
+        d["refunds"] = refunds
+        for where in (d["total"], *((d["today"],) if charged_on == d["day"] else ())):
+            if int(where.get(key, 0)) > 0:
+                where[key] = int(where[key]) - 1
+        if charged_on == d["day"]:
+            d["server"] = max(0, int(d.get("server", 0)) - 1)
+
+    def pending_charges(self) -> set[str]:
+        """Job ids charged by take() whose job @pm hasn't yet seen in the jobs file."""
+        with self.lock:
+            return set(self.data.get("charges") or {})
+
+    def settle_charges(self, pending: set[str], committed: set[str]) -> list[str]:
+        """`pending` (read before the jobs file): a charge whose job is there is the job's to refund and dropped;
+        one whose job is missing was never committed (the enqueue's write failed) and is given back, unless it is
+        older than CHARGE_SURE_S (the job may have been pruned: dropped, logged). The job ids given back."""
+        with self.lock:
+            d, given = self._today(), []
+            charges = d.setdefault("charges", {})
+            for job_id in sorted(pending & set(charges)):
+                charge = charges.pop(job_id)
+                charge = charge if isinstance(charge, dict) else {}     # damaged: too old to tell, below
+                if job_id in committed:
+                    continue
+                if self.clock() - float(charge.get("at") or 0) >= CHARGE_SURE_S:
+                    log.warning("trial build charge %s: no job, too old to tell; not given back", job_id)
+                elif job_id not in (d.get("refunds") or {}):
+                    self._give(d, str(charge.get("id")), str(charge.get("on")), job_id)
+                    given.append(job_id)
+            if pending:
+                self._publish(d)
+            return given
+
+    def take(self, github_id: int, job_id: str | None = None) -> str:
+        """Count one build; the day it was counted on (kept with the job, for an exact refund). `job_id`: kept as a
+        pending charge in the same write, so one whose job never reaches the jobs file is given back
+        (settle_charges; GPT review round 2: the enqueue saved the charge before the job)."""
         with self.lock:
             d, key = self._today(), str(github_id)
+            if job_id is not None:
+                d.setdefault("charges", {})[job_id] = {"id": key, "on": d["day"], "at": self.clock()}
             d["today"][key] = int(d["today"].get(key, 0)) + 1
             d["total"][key] = int(d["total"].get(key, 0)) + 1
             d["server"] = int(d.get("server", 0)) + 1
