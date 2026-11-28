@@ -97,6 +97,38 @@ class EmptyRepo(unittest.TestCase):
         self.assertEqual(d.fake.pulls[pr]["state"], "open")               # never closed by a recycle
         self.assertFalse([r for r in d.fake.requests if r[0] == "DELETE" and "/git/refs/" in r[1]])   # nor its branch
 
+    def test_a_failed_read_keeps_a_lease_with_an_open_pr_and_never_recycles_it(self):
+        """GPT review round 3: a transient GitHub error on a returning visitor's repo zeroed their lease, so the
+        next visitor's lease recycled it, closing their open PR and deleting its branch."""
+        d = self.two_repos()
+        d.fake.issues[kit.REPO] = [dict(i) for i in d.fake.issues[SECOND]]
+        first = self.run_one(d)
+        self.assertEqual(first["outcome"]["repo"], kit.REPO)
+        pr, since = first["outcome"]["pr"], d.pool.entry(kit.REPO)["since"]
+        real = d.gh.seeded_issues
+
+        async def flaky(token, repo):
+            raise trial_github.github.GitHubError("HTTP 502")
+        d.gh.seeded_issues = flaky
+        again = self.run_one(d)
+        self.assertEqual(again["outcome"]["why"], "github")
+        self.assertEqual(d.pool.entry(kit.REPO)["since"], since)          # the lease holding their PR is kept
+        self.assertFalse(d.pool.has_work(kit.REPO))                       # passed over a while: no retry loop
+        d.gh.seeded_issues = real
+        self.assertEqual(asyncio.run(d.pool.lease(d.gh, 888)), SECOND)    # the next visitor gets the free one
+        self.now[0] += trial_pool.EMPTY_RECHECK_S                         # looked at again; a third one asks
+        with self.assertRaises(trial_pool.NoRepoFree):
+            asyncio.run(d.pool.lease(d.gh, 999))
+        self.assertEqual(d.fake.pulls[pr]["state"], "open")               # never closed by a recycle
+        self.assertFalse([r for r in d.fake.requests if r[0] == "DELETE" and "/git/refs/" in r[1]])   # nor its branch
+
+    def test_a_failed_read_on_a_lease_that_opened_nothing_releases_it(self):
+        d = self.two_repos()
+        d.pool.state[kit.REPO] = {"template": "t", "github_id": 777, "since": self.now[0], "prs": []}
+        d.pool.unreadable(kit.REPO)
+        self.assertEqual(d.pool.entry(kit.REPO)["since"], 0.0)
+        self.assertTrue(d.pool.has_work(kit.REPO))                        # anyone may lease it at once
+
     def test_an_emptied_repo_whose_lease_opened_nothing_is_released(self):
         d = self.two_repos()
         d.pool.state[kit.REPO] = {"template": "t", "github_id": 777, "since": self.now[0], "prs": []}

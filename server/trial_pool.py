@@ -126,7 +126,7 @@ class Pool:
             self.state[repo] = {**e, "since": 0.0}
 
     def has_work(self, repo: str) -> bool:
-        """Not found without a seeded issue in the last EMPTY_RECHECK_S (the operator may seed it meanwhile)."""
+        """Not set aside (no seeded issue, or unreadable with a PR) in the last EMPTY_RECHECK_S."""
         return repo not in self.empty or self.clock() - self.empty[repo] >= EMPTY_RECHECK_S
 
     def emptied(self, repo: str) -> None:
@@ -136,6 +136,15 @@ class Pool:
         (GPT review); ended() frees it once those PRs are closed."""
         self.empty[repo] = self.clock()
         if not self.entry(repo).get("prs"):
+            self.release(repo)
+
+    def unreadable(self, repo: str) -> None:
+        """GitHub refused a read of `repo` during a build. A lease that opened no PR is released, so the next try
+        leases another; one holding a PR is kept, never zeroed, since a recycle would close a PR the visitor may
+        still have open (GPT review round 3), and only passed over a while so their retry goes elsewhere."""
+        if self.entry(repo).get("prs"):
+            self.empty[repo] = self.clock()
+        else:
             self.release(repo)
 
     def opened(self, repo: str, number: int) -> None:
