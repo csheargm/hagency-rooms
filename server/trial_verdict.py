@@ -109,12 +109,16 @@ def ran_at_all(v: dict) -> bool:
             and not v.get("overflow") and isinstance(v.get("results"), dict) and bool(v["results"]))
 
 
-def judge(v: dict | None, expected: set) -> str | None:
-    """None: passed. Else the WHY key: "tests_unrun" (no trustworthy run) or "tests_failed"."""
+def judge(v: dict | None, expected: set, need_guard: bool = True) -> str | None:
+    """None: passed. Else the WHY key: "tests_unrun" (no trustworthy run) or "tests_failed". The sandbox is Linux,
+    so a harness that couldn't make itself non-dumpable is untrusted there (review: fail closed); only the local
+    real-harness test, which may run on macOS, passes need_guard=False."""
     if v is None or not expected or not ran_at_all(v):
         return "tests_unrun"
     if not v.get("guarded"):
         log.warning("trial verdict: the harness couldn't make itself non-dumpable")
+        if need_guard:
+            return "tests_unrun"
     results = v["results"]
     reported = {PARAM_RE.sub("", n) for n, outcome in results.items() if outcome == "passed"}
     if (v.get("bad") or v.get("lingering") or v["exit"] != 0 or expected - reported

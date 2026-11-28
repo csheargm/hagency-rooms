@@ -75,6 +75,8 @@ class Parse(unittest.TestCase):
             for change in changes:
                 self.assertEqual(tv.judge({**self.good, **change}, self.run.expected), why, change)
         self.assertEqual(tv.judge(self.good, set()), "tests_unrun")       # a template with no tests proves nothing
+        self.assertEqual(tv.judge({**self.good, "guarded": False}, self.run.expected), "tests_unrun")   # fail closed
+        self.assertIsNone(tv.judge({**self.good, "guarded": False}, self.run.expected, need_guard=False))
         self.assertIsNone(tv.judge({**self.good, "results": {f"{ADD}[1]": "passed", f"{ADD}[2]": "passed"}},
                                    self.run.expected))                     # parametrized ids count
 
@@ -106,7 +108,7 @@ class RealHarness(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PYTHONPATH": ""}):
             out = subprocess.run(["bash", "-c", run.command(cmd, 60)], cwd=folder, capture_output=True, text=True, timeout=120)
         self.assertFalse((folder / run.key_file).exists())            # the key is gone before the tests run
-        return tv.judge(tv.parse(out.stdout, run), run.expected)
+        return tv.judge(tv.parse(out.stdout, run), run.expected, need_guard=sys.platform.startswith("linux"))
 
     def test_a_real_fix_passes_and_a_broken_one_fails(self):
         self.assertIsNone(self.judge(kit.FIXED))
