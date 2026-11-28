@@ -146,7 +146,7 @@ class Bridge(BridgeVoice, BridgeCustom, bridge_followup.BridgeFollowUp, BridgeSt
         try:
             async with self.turns:
                 kind = task.get("kind")
-                room_repo = await room_state.repo_of(self.client, room_id)
+                room_repo = await solo_review.task_repo(self.client, room_id, task)   # None: rebound since the 👍
                 if kind != "card" and (not room_repo or task.get("repo") != room_repo):   # the room's bound repo (a card needs none)
                     result = {"kind": kind, "issue": task.get("issue"), "task_id": task.get("task_id"),
                               "error": "wrong repo", "line": f"{kind} refused: the task isn't for this room's repo"}

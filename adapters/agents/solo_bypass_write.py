@@ -21,6 +21,7 @@ ACTOR_FIELDS = ("actor_id", "actor_type", "bypass_mode")
 STATUS_LINE = re.compile(r"\AHTTP/\S+ (\d{3})\b")   # the first line `gh api --include` prints
 CLIENT_ERROR = range(400, 500)                        # GitHub refused the request: nothing was written
 REQUEST_TIMEOUT = 408                                 # ...except a timeout, which may have been half taken
+NOT_FOUND = 404                                       # a ruleset read GitHub itself answered "not there"
 
 
 class Unsure(ValueError):   # the bypass write may have landed, but whether it did couldn't be read (nightly review)
@@ -33,7 +34,11 @@ class Refused(ValueError):  # GitHub answered the write with a 4xx status: nothi
 
 def http_status(e: GitHubError) -> int | None:
     """The HTTP status of the response gh printed (None: no response came, e.g. a timeout or a network error)."""
-    m = STATUS_LINE.match(getattr(e, "stdout", "") or "")
+    return status_of(getattr(e, "stdout", ""))
+
+
+def status_of(out: str) -> int | None:
+    m = STATUS_LINE.match(out or "")
     return int(m.group(1)) if m else None
 
 
@@ -81,13 +86,24 @@ async def _admin_of(agent: str, repo: str) -> bool:
     return isinstance(info, dict) and (info.get("permissions") or {}).get("admin") is True
 
 
+async def read_status(agent: str, repo: str, rid: int) -> int | None:
+    """GitHub's own HTTP status for reading the ruleset (`gh api --include --silent`: the status line, no body);
+    None when no response came (GPT review round 3: words like "404" in an error message never decide it)."""
+    try:
+        return status_of(await run(["api", f"repos/{repo}/rulesets/{rid}", "--include", "--silent"], agent))
+    except GitHubError as e:
+        return http_status(e)
+
+
 async def read_actors(agent: str, repo: str, rid: int, on: bool) -> tuple[dict | None, list[dict]]:
-    """(the ruleset, its bypass list); (None, []) when it is gone and that is fine (taking ours out)."""
+    """(the ruleset, its bypass list); (None, []) when it is gone and that is fine (taking ours out): only on
+    GitHub's own 404 for it, from an account still the repo's admin. Any other failure is raised, so the ruleset
+    stays on record (GPT review round 3: a transport error mentioning 404 dropped a bypass still there)."""
     try:
         rs = await run_json(["api", f"repos/{repo}/rulesets/{rid}"], agent)
-    except GitHubError as e:
-        if not on and "404" in str(e) and await _admin_of(agent, repo):   # deleted (or another repo's): nothing left
-            return None, []
+    except GitHubError:
+        if not on and await read_status(agent, repo, rid) == NOT_FOUND and await _admin_of(agent, repo):
+            return None, []                   # deleted (or another repo's): nothing left
         raise
     if not isinstance(rs, dict) or not isinstance(rs.get("bypass_actors"), list):   # shown to admins only
         raise ValueError(NOT_ADMIN.format(repo=repo, why="the ruleset's bypass list isn't readable"))

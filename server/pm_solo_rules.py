@@ -22,6 +22,7 @@ from server import console_auto_update
 from server import github_setup, ownership
 from server.pm_cards import cannot, local
 from server.pm_solo_code import NEEDS_UPDATE, REPO_CHANGED, UNREADABLE, SoloCode
+from server.pm_solo_result import ids_in, ruleset_line
 
 KEEP = object()               # write_solo: keep that field as it is
 KEEP_JOBS_S = 7 * 24 * 3600   # an unanswered ask is forgotten after this
@@ -91,11 +92,12 @@ class SoloRules(SoloCode):
         then = (ASKED if asked else BY_HAND).format(again=AGAIN_ON if on else AGAIN_OFF)
         await self.say(rid, NEEDS_UPDATE.format(agent=local(agent)) + then + (" " + NOT_WANTED if not on and bypass else ""))
 
-    async def ask_ruleset(self, room: MatrixRoom, sender: str, on: bool, ids: list[int], expect: str) -> None:
+    async def ask_ruleset(self, room: MatrixRoom, sender: str, on: bool, ids: list[int], expect: str,
+                          binding: str | None = None, offs: int | None = None) -> None:
         """Ask the room owner's agent to let admins merge past the review rule (on), or to take the entries
         Hagency added (ids) out again, on `expect`, the repo consented to / recorded for, only while it is still
-        the room's (GPT review: a rebind in between never gets the task). Never silent: what can't be done is
-        said, with what to change."""
+        the room's; binding, offs: the 👍's binding event and solo_offs, checked after the agent is chosen, under the
+        binding lock (record_on) and by the agent (GPT review round 3: A → B → A or an off meanwhile). Never silent."""
         rid = room.room_id
         agent, old = await self.ruleset_agent(room, sender, on)
         try:                                  # read after the agent is chosen (GPT review: a switch-off meanwhile)
@@ -103,12 +105,13 @@ class SoloRules(SoloCode):
         except room_state.StateUnreadable:
             await self.say(rid, UNREADABLE)
             return
-        repo = state["bound"]
-        if repo != expect or (on and not solo_review.live(state, repo)):   # solo is only on with a repo; its
-            if repo and on:                                                 # removal says what's left
-                await self.say(rid, BYPASS_MOVED if repo != expect else BYPASS_OFF)
+        repo, offed = state["bound"], offs is not None and self.solo_offs(rid) != offs
+        if (moved := repo != expect or bool(binding) and state["binding_id"] != binding) or on and (
+                offed or not solo_review.live(state, repo)):   # solo is only on with a repo; its removal says what's left
+            if repo and on:
+                await self.say(rid, BYPASS_MOVED if moved else BYPASS_OFF)
             return
-        if on and agent and (err := await self.record_on(rid, expect)):   # older agent code reads only an explicit "on"
+        if on and agent and (err := await self.record_on(rid, expect, binding=binding, offs=offs)):   # older code: "on"
             await self.say(rid, err)
             return
         if agent is None and old:             # an owner's agent is here, on code from before the task
@@ -123,8 +126,8 @@ class SoloRules(SoloCode):
             jobs.pop(old, None)
         jobs[task_id] = {"room": rid, "agent": agent, "on": on, "by": sender, "at": now, "repo": repo}
         what = "let repo admins merge past" if on else "take the admin bypass Hagency added out of"
-        await self.say(rid, f"{agent}: {what} GitHub's review rule on {repo}", agent,
-                       {"kind": solo_review.TASK_KIND, "task_id": task_id, "repo": repo, "on": on, "rulesets": ids})
+        await self.say(rid, f"{agent}: {what} GitHub's review rule on {repo}", agent, {"kind": solo_review.TASK_KIND,
+                       "task_id": task_id, "repo": repo, "on": on, "rulesets": ids, **({"binding": binding} if binding else {})})
 
     async def take_out(self, room: MatrixRoom, sender: str, state: dict) -> None:
         """Hagency's recorded bypass out again: by the owner's agent while it is still the room's repo, else said
@@ -222,7 +225,7 @@ class SoloRules(SoloCode):
     async def bypass_confirmed(self, room: MatrixRoom, sender: str, asked: object, binding: object = None) -> str | None:
         """The 👍 to the bypass question: the room owner's agent is asked, for the very repo the question named,
         while solo review is still on, and only for a joined moderator read now (GPT review: never the cache)."""
-        rid = room.room_id
+        rid, offs = room.room_id, self.solo_offs(room.room_id)   # an off from here on wins (ask_ruleset)
         try:
             state = await solo_review.read(self.client, rid, strict=True)
             mod = await room_state.joined_moderator(self.client, rid, sender)
@@ -235,7 +238,7 @@ class SoloRules(SoloCode):
         if err:
             await self.say(rid, err)
             return err
-        await self.ask_ruleset(room, sender, True, [], asked)
+        await self.ask_ruleset(room, sender, True, [], asked, binding, offs)
         return None
 
     async def on_solo_result(self, room: MatrixRoom, sender: str, result: dict) -> None:
@@ -284,17 +287,3 @@ class SoloRules(SoloCode):
         else:
             await self.say(rid, ruleset_line(repo, job["on"], bool(changed), bool(result.get("already"))))
 
-
-def ids_in(result: dict, key: str) -> set[int]:
-    return {i for i in result.get(key) or [] if isinstance(i, int)}
-
-
-def ruleset_line(repo: str, on: bool, changed: bool, already: bool) -> str:
-    if on and changed:
-        return (f"✓ GitHub's review rule on {repo} now lets repo admins merge pull requests past it. I'll take that "
-                "out again when solo review is switched off.")
-    if on:
-        return (f"✓ GitHub's review rule on {repo} already lets repo admins merge pull requests past it." if already
-                else f"✓ {repo} has no GitHub review rule to change.")
-    return (f"✓ I took the admin bypass Hagency added out of GitHub's review rule on {repo}." if changed
-            else f"Nothing to take out of GitHub's review rule on {repo}.")
