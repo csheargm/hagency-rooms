@@ -7,14 +7,18 @@ The worker never believes an exit code or a report file the patched code could w
     key from a file and deletes it before the tests start, collects each test's outcome from a pipe (with a
     token) through our plugin, and prints one signed line;
   - here: exactly one line with the right HMAC and nonce, every expected test (exact id) reported passed in
-    its setup, call and teardown, the session reported finished, nothing failed, skipped, malformed or left
-    running, exit 0. Anything missing, unparseable or contradictory FAILS.
+    its setup, call and teardown, exactly one session end reported passed, the expected ids equal to what
+    pytest collected, tests/ unchanged, nothing failed, skipped, malformed, out of order or left running,
+    exit 0. Anything missing, unparseable or contradictory FAILS.
 What remains forgeable (stated to visitors, see VISITOR_NOTE): code under test that a template test imports
 runs in the same process as the tests, so code written to cheat (e.g. finding the token and pipe, or
 special-casing the test's inputs) can still make tests report passing. A template whose tests run the code as a
-subprocess (and never import it) keeps the token and pipe out of its reach (the plugin makes pytest
-non-dumpable), but special-casing the inputs still works; the cheat has to be in the diff, which the AI self-check and a
-person read before merging. A sandbox user with root (sudo) could also read the harness's memory.
+subprocess (and never import it) keeps the token and pipe out of /proc's reach (the plugin makes pytest
+non-dumpable), but not the files: the child runs as the same user, so it can rewrite a helper or data fixture
+that a later test loads; tests/ is made read-only and hashed around the run, which catches a change left behind,
+not one that is chmodded back and restored. Special-casing the inputs still works too; the cheat has to be in the
+diff, which the AI self-check and a person read before merging. A sandbox user with root (sudo) could also read the
+harness's memory.
 """
 import ast
 import base64
@@ -56,7 +60,8 @@ class Run:
 
     def command(self, test_cmd: str, timeout_s: int) -> str:
         args = {"key_file": self.key_file, "cmd": test_cmd, "plugin": PLUGIN_SRC, "timeout": timeout_s,
-                "nonce": self.nonce, "mark": MARK, "max_results": MAX_RESULTS, "max_bytes": MAX_VERDICT - 1024}
+                "nonce": self.nonce, "mark": MARK, "trusted": TEST_DIR.rstrip("/"), "max_results": MAX_RESULTS,
+                "max_bytes": MAX_VERDICT - 1024}
         blob = base64.b64encode(json.dumps(args).encode()).decode()
         return f"{HARNESS_PYTHON} -c {shlex.quote(HARNESS_SRC)} {blob}"
 
@@ -120,7 +125,7 @@ def ran_at_all(v: dict) -> bool:
     code = v.get("exit")
     return (isinstance(code, int) and code != NO_TESTS and code < 126 and not v.get("timeout")
             and v.get("finished") is True and not v.get("overflow")
-            and isinstance(v.get("results"), dict) and bool(v["results"]))
+            and isinstance(v.get("results"), dict) and bool(v["results"]) and isinstance(v.get("collected"), list))
 
 
 def judge(v: dict | None, expected: set, need_guard: bool = True) -> str | None:
@@ -133,9 +138,13 @@ def judge(v: dict | None, expected: set, need_guard: bool = True) -> str | None:
         log.warning("trial verdict: the harness couldn't make itself non-dumpable")
         if need_guard:
             return "tests_unrun"
-    results = v["results"]
+    results, collected = v["results"], set(v["collected"])
     reported = {n for n, outcome in results.items() if outcome == "passed"}   # exact ids (review: no suffix strip)
     if (v.get("bad") or v.get("lingering") or v["exit"] != 0 or expected - reported
             or any(outcome != "passed" for outcome in results.values())):
         return "tests_failed"     # a failure, a forged or stray line, a test missing, or exit and results disagree
+    if v.get("session") != "passed" or v.get("tampered") is not False:
+        return "tests_failed"     # pytest said the session failed, or the trusted tests/ changed (GPT round 2)
+    if collected != expected or set(results) - collected:
+        return "tests_failed"     # the manifest left out a collected case, or a result for a test never collected
     return None

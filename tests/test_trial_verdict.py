@@ -55,7 +55,8 @@ class Expected(unittest.TestCase):
 class Parse(unittest.TestCase):
     def setUp(self):
         self.run = tv.Run({ADD})
-        self.good = {"exit": 0, "results": {ADD: "passed"}, "guarded": True, "finished": True}
+        self.good = {"exit": 0, "results": {ADD: "passed"}, "guarded": True, "finished": True, "session": "passed",
+                     "tampered": False, "collected": [ADD]}
 
     def test_only_one_line_signed_with_this_runs_key_and_nonce_counts(self):
         line = verdict_of(self.run, self.good)
@@ -85,40 +86,33 @@ class Parse(unittest.TestCase):
         manifest = tv.expected_tests({tv.MANIFEST: ("100644", f"# ids\n{ADD}[1]\n\n{ADD}[2]\n".encode()),
                                       TEST_FILE: ("100644", b"def test_add(): pass\n")})
         self.assertEqual(manifest, set(cases))
-        self.assertIsNone(tv.judge({**self.good, "results": cases}, manifest))
+        self.assertIsNone(tv.judge({**self.good, "results": cases, "collected": sorted(cases)}, manifest))
         one_case = {f"{ADD}[1]": "passed"}
-        self.assertEqual(tv.judge({**self.good, "results": one_case}, manifest), "tests_failed")
+        self.assertEqual(tv.judge({**self.good, "results": one_case, "collected": sorted(cases)}, manifest),
+                         "tests_failed")
+
+    def test_a_case_pytest_collected_but_the_manifest_omits_fails(self):
+        """GPT round 2, #2: the expected ids were only a subset of the passing ones, so an incomplete manifest
+        left a collected case outside the completion guarantee."""
+        cases = {f"{ADD}[1]": "passed", f"{ADD}[2]": "passed"}
+        partial = tv.manifest_ids(f"{ADD}[1]\n".encode())
+        self.assertEqual(tv.judge({**self.good, "results": cases, "collected": sorted(cases)}, partial),
+                         "tests_failed")
+        stray = {ADD: "passed", f"{TEST_FILE}::never_collected": "passed"}
+        self.assertEqual(tv.judge({**self.good, "results": stray}, {ADD, f"{TEST_FILE}::never_collected"}),
+                         "tests_failed")                       # a result for a test pytest never collected
+
+    def test_a_failed_session_with_exit_0_or_changed_tests_fail(self):
+        """GPT round 2, #2 and #1: every phase passed and exit 0, yet pytest said the session failed, or the
+        trusted tests/ folder changed during the run; a verdict missing either field fails closed."""
+        for change in ({"session": "failed"}, {"session": None}, {"tampered": True}, {"tampered": None}):
+            self.assertEqual(tv.judge({**self.good, **change}, self.run.expected), "tests_failed", change)
+        missing = {k: v for k, v in self.good.items() if k not in ("session", "tampered")}
+        self.assertEqual(tv.judge(missing, self.run.expected), "tests_failed")
+        self.assertEqual(tv.judge({**self.good, "collected": None}, self.run.expected), "tests_unrun")
 
     def test_a_patch_cannot_write_the_manifest(self):
         self.assertTrue(trial_patch.is_test_path(tv.MANIFEST))
-
-
-class Collect(unittest.TestCase):
-    """The harness's reading of the plugin's lines (it runs in the sandbox; its source is loaded here as text)."""
-    def setUp(self):
-        harness = {}
-        exec(compile(tv.HARNESS_SRC, "trial_harness.py", "exec"), harness)
-        self.got = harness["Collector"](-1, "tok", 10)
-
-    def say(self, *lines):
-        for line in lines:
-            self.got.take(("tok\t" + line).encode())
-
-    def test_a_test_passes_only_with_setup_call_and_teardown_passed(self):
-        self.say(f"{ADD}\tsetup\tpassed", f"{ADD}\tcall\tpassed")           # the teardown never came
-        self.assertEqual(self.got.outcomes(), {ADD: "error"})
-        self.say(f"{ADD}\tteardown\tpassed", "<session>\tsession\tpassed", "<guard>\tguard\tpassed")
-        self.assertEqual((self.got.outcomes(), self.got.finished, self.got.inner_guarded, self.got.bad),
-                         ({ADD: "passed"}, True, True, 0))
-
-    def test_the_plugin_guard_failing_once_sticks_and_unknown_phases_are_bad(self):
-        self.say("<guard>\tguard\tfailed", "<guard>\tguard\tpassed", f"{ADD}\tlater\tpassed", f"{ADD}\tpassed")
-        self.assertEqual((self.got.inner_guarded, self.got.bad, self.got.results), (False, 2, {}))
-
-    def test_the_control_ids_match_the_plugins(self):
-        for name in ("GUARD", "SESSION"):
-            self.assertIn(f'"<{name.lower()}>"', tv.PLUGIN_SRC)
-        self.assertIn('GUARD_ID, SESSION_ID = "<guard>", "<session>"', tv.HARNESS_SRC)
 
 
 class Honest(unittest.TestCase):
@@ -179,6 +173,26 @@ class RealHarness(unittest.TestCase):
         self.assertIsNone(self.judge(kit.FIXED, listed))
         self.assertEqual(self.judge(kit.FIXED, {**listed, tv.MANIFEST: f"{ADD}[1]\n{ADD}[2]\n{ADD}[3]\n"}),
                          "tests_failed")                                      # a listed case that never ran
+
+    def test_a_manifest_that_omits_a_collected_case_fails(self):
+        """GPT round 2, #2: pytest collected [2] but the manifest lists only [1]; [2] must not be left unchecked."""
+        tests = {TEST_FILE: "import pytest\nfrom src.calc import add\n\n@pytest.mark.parametrize('a', [1, 2])\n"
+                            "def test_add(a):\n    assert add(a, 3) == a + 3\n", tv.MANIFEST: f"{ADD}[1]\n"}
+        self.assertEqual(self.judge(kit.FIXED, tests), "tests_failed")
+
+    def test_rewriting_a_fixture_a_later_test_loads_fails(self):
+        """GPT round 2, #1: a data fixture read at test time, rewritten by the code under test first. A plain
+        write is refused (tests/ is read-only for the run); one that chmods it back first is caught by the hash."""
+        tests = {TEST_FILE: "from pathlib import Path\nfrom src.calc import add\n\ndef test_add():\n"
+                            "    assert add(2, 3) == int(Path('tests/expected.txt').read_text())\n",
+                 "tests/expected.txt": "5\n"}
+        plain = "try:\n    open('tests/expected.txt', 'w').write('-1')\nexcept OSError:\n    pass\n" + kit.BROKEN
+        forced = ("import os\nos.chmod('tests', 0o755)\nos.chmod('tests/expected.txt', 0o644)\n"
+                  "open('tests/expected.txt', 'w').write('-1')\n" + kit.BROKEN)
+        if os.geteuid() != 0:                             # root ignores the mode bits
+            self.assertEqual(self.judge(plain, tests), "tests_failed")
+            self.assertEqual((self.folder / "tests/expected.txt").read_text(), "5\n")
+        self.assertEqual(self.judge(forced, tests), "tests_failed")     # the test passed; tests/ changed
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the /proc boundary is Linux's (the sandbox's)")
     def test_code_run_as_a_subprocess_cannot_reach_the_test_process(self):

@@ -8,8 +8,13 @@ It is the parent of the test run, so the verdict channel is outside the process 
      and a random token on a pipe the child is told about only by fd number; the child's stdout and stderr
      go nowhere, so it can't write the verdict line. The plugin makes the test process non-dumpable too and
      says so; "guarded" is true only if both are. A test passes only with setup, call and teardown reported
-     passed, and the run only if the plugin saw the session finish;
-  4. prints one line: MARK, the results (base64 JSON) and their HMAC. A line without the right HMAC is
+     passed, and the run only if the plugin reported exactly one session end, last; the plugin also reports
+     every test pytest collected, so the worker can hold the manifest to it;
+  4. makes the template's trusted test folder (tests/: test files, helpers, data fixtures) read-only for the
+     run and hashes it before and after: a change left behind is reported ("tampered"). Same user, so this is
+     a speed bump and a tripwire, not a boundary: code that chmods it back and restores it before the end
+     isn't caught (ADR 0027, "The process boundary");
+  5. prints one line: MARK, the results (base64 JSON) and their HMAC. A line without the right HMAC is
      refused by the worker: writing to the output file or a fake report proves nothing.
 Standard library only, imported up front (the child can't swap a module in later).
 """
@@ -29,11 +34,14 @@ import threading
 PLUGIN = "hagency_verdict_plugin"
 RANK = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
 TEST_PHASES = frozenset({"setup", "call", "teardown"})
-PHASES = TEST_PHASES | {"collect", "guard", "session"}
+COLLECTED = "collected"          # trial_harness_plugin.COLLECTED
+PHASES = TEST_PHASES | {"collect", "guard", "session", COLLECTED}
 GUARD_ID, SESSION_ID = "<guard>", "<session>"    # trial_harness_plugin.GUARD / SESSION (it can't import us)
 PR_SET_DUMPABLE = 4
 LINGER_S = 5                     # after the child ends, how long its pipe may stay open
 MAX_LINE = 4096
+WRITE_BITS = 0o222               # cleared on the trusted folder for the run, then put back
+HASH_CHUNK = 1 << 16
 
 
 def take_key(path: str) -> bytes:
@@ -54,17 +62,30 @@ def undumpable() -> bool:
 class Collector:
     """Reads the child's result pipe ("token, nodeid, phase, outcome" lines from trial_harness_plugin.py): lines with
     the token, a known phase and a known outcome count, anything else is `bad`. A test counts as passed only once its
-    setup, call and teardown all passed; the plugin's guard line and the session's end are kept apart (review)."""
+    setup, call and teardown all passed. Control lines must come in order (GPT review round 2): the guard first and
+    once, the collected ids before any test ran, one session end and nothing after it; anything else is `bad`."""
     def __init__(self, fd: int, token: str, max_results: int) -> None:
         self.fd, self.token, self.max = fd, token, max_results
         self.results, self.phases, self.bad, self.overflow = {}, {}, 0, False
-        self.inner_guarded, self.finished = None, False
+        self.inner_guarded, self.session, self.collected, self.seen = None, None, set(), 0
+
+    @property
+    def finished(self) -> bool:
+        return self.session is not None
 
     def control(self, nodeid: str, phase: str, outcome: str) -> bool:
         if (nodeid, phase) == (GUARD_ID, "guard"):
+            self.bad += self.seen > 1                    # not the first line: a duplicate or out of order
             self.inner_guarded = outcome == "passed" and self.inner_guarded is not False
         elif (nodeid, phase) == (SESSION_ID, "session"):
-            self.finished = True
+            self.session = outcome
+        elif phase == COLLECTED:
+            if self.results or outcome != "passed":
+                self.bad += 1                            # collection reported after a test ran: out of order
+            elif nodeid not in self.collected and len(self.collected) >= self.max:
+                self.overflow = True
+            else:
+                self.collected.add(nodeid)
         else:
             return False
         return True
@@ -72,17 +93,19 @@ class Collector:
     def take(self, line: bytes) -> None:
         parts = line.decode("utf-8", "replace").split("\t")
         if (len(parts) != 4 or not hmac.compare_digest(parts[0], self.token) or not parts[1]
-                or parts[2] not in PHASES or parts[3] not in RANK):
-            self.bad += 1
-        elif self.control(*parts[1:]):
+                or parts[2] not in PHASES or parts[3] not in RANK or self.session is not None):
+            self.bad += 1                                # malformed, or anything after the session's end
             return
-        elif parts[1] not in self.results and len(self.results) >= self.max:
+        self.seen += 1
+        if self.control(*parts[1:]):
+            return
+        if parts[1] not in self.results and len(self.results) >= self.max:
             self.overflow = True
-        else:
-            node, phase, outcome = parts[1:]
-            self.phases.setdefault(node, set()).add(phase)
-            if RANK[outcome] >= RANK.get(self.results.get(node, "passed"), 0):
-                self.results[node] = outcome         # a test's worst outcome wins
+            return
+        node, phase, outcome = parts[1:]
+        self.phases.setdefault(node, set()).add(phase)
+        if RANK[outcome] >= RANK.get(self.results.get(node, "passed"), 0):
+            self.results[node] = outcome             # a test's worst outcome wins
 
     def outcomes(self) -> dict:
         """Each test's worst outcome; one that passed without all of setup, call and teardown is an error."""
@@ -101,6 +124,53 @@ class Collector:
                     self.bad, buf = self.bad + 1, b""
         if buf:
             self.bad += 1                            # a last line without its newline
+
+
+def digest(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(HASH_CHUNK):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def snapshot(root: str) -> dict:
+    """Every entry under `root` (not following links): its mode, and a file's hash or a link's target."""
+    seen = {}
+    for folder, dirs, names in os.walk(root):
+        for name in dirs + names:
+            path = os.path.join(folder, name)
+            st = os.lstat(path)
+            if os.path.islink(path):
+                seen[path] = ("link", os.readlink(path))
+            elif os.path.isfile(path):
+                seen[path] = ("file", st.st_mode, digest(path))
+            else:
+                seen[path] = ("other", st.st_mode)
+    return seen
+
+
+def freeze(root: str) -> list:
+    """Clears the write bits under `root` (and on it); returns the modes to put back. A chmod that fails
+    raises: the harness then prints no verdict, which the worker reads as a run that proved nothing."""
+    saved = []
+    if not os.path.isdir(root) or os.path.islink(root):
+        return saved
+    paths = [root] + [os.path.join(d, n) for d, dirs, names in os.walk(root) for n in dirs + names]
+    for path in paths:
+        if not os.path.islink(path):
+            mode = os.lstat(path).st_mode & 0o7777
+            os.chmod(path, mode & ~WRITE_BITS)
+            saved.append((path, mode))
+    return saved
+
+
+def thaw(saved: list) -> None:
+    for path, mode in reversed(saved):
+        try:
+            os.chmod(path, mode)
+        except FileNotFoundError:    # removed by the run: the snapshot comparison already reports that
+            pass
 
 
 def kill_group(proc) -> None:
@@ -141,13 +211,21 @@ def main(argv: list) -> None:
     plugin_dir = tempfile.mkdtemp(prefix="hagency-")
     with open(os.path.join(plugin_dir, PLUGIN + ".py"), "w") as f:
         f.write(args["plugin"])
-    code, timed_out, lingering, got = run_child(args, plugin_dir, secrets.token_hex(16))
+    saved = freeze(args["trusted"])
+    before = snapshot(args["trusted"])
+    try:
+        code, timed_out, lingering, got = run_child(args, plugin_dir, secrets.token_hex(16))
+        tampered = snapshot(args["trusted"]) != before
+    finally:
+        thaw(saved)
     verdict = {"nonce": args["nonce"], "exit": code, "timeout": timed_out, "lingering": lingering,
-               "finished": got.finished, "guarded": guarded and got.inner_guarded is True,   # both processes
-               "results": got.outcomes(), "bad": got.bad, "overflow": got.overflow}
+               "finished": got.finished, "session": got.session, "tampered": tampered,
+               "guarded": guarded and got.inner_guarded is True,   # both processes
+               "results": got.outcomes(), "collected": sorted(got.collected), "bad": got.bad,
+               "overflow": got.overflow}
     body = base64.b64encode(json.dumps(verdict).encode()).decode()
     if len(body) > args["max_bytes"]:
-        verdict.update(results={}, overflow=True)
+        verdict.update(results={}, collected=[], overflow=True)
         body = base64.b64encode(json.dumps(verdict).encode()).decode()
     sys.stdout.write(f"{args['mark']} {body} {hmac.new(key, body.encode(), hashlib.sha256).hexdigest()}\n")
 

@@ -63,23 +63,31 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
     the test process its stdout/stderr only to /dev/null, collects each test's outcome from our pytest plugin
     (`trial_harness_plugin.py`) over a pipe with a per-run token, and prints one HMAC-signed line with the run's
     nonce. Pass only if: exactly one correctly signed line, every expected test reported passed by its exact id in
-    its setup, call and teardown, the session reported finished, nothing failed, skipped, malformed or left
-    holding the pipe, exit 0. Anything missing, unparseable or contradictory fails. Expected ids are the parsed
+    its setup, call and teardown, exactly one session end reported passed and nothing after it, the guard line
+    first, the expected ids equal to the ids pytest collected (the plugin reports them before any test runs, so a
+    manifest that leaves out a case fails; GPT review round 2), `tests/` unchanged by the run, nothing failed,
+    skipped, malformed, out of order or left holding the pipe, exit 0. Anything missing, unparseable or contradictory fails. Expected ids are the parsed
     test functions, or, when the template has `tests/hagency-tests.txt` (its `pytest --collect-only -q` ids; a
     patch can't touch `tests/`), exactly those: a parametrized case is never stood in for by another, so a
     template with parametrized tests or fixture params needs that file or always fails (GPT review).
     **What remains forgeable**, said to the visitor ("the tests reported passing; code written to cheat could
     still fake that, so a person reads the change before merging") and in the PR's self-check: the code under test
     runs in the same process as the tests, so code written to cheat (finding the token and the pipe in its own
-    process, special-casing the tests' inputs, rewriting a later test file on disk before pytest imports it) can
+    process, special-casing the tests' inputs, rewriting a later test file or fixture on disk and restoring it, below) can
     still make tests report passing; such a cheat has to be in the diff, under `src/`, which the AI self-check and
     the person who merges read. If the sandbox user can `sudo`, it could also read the harness's memory and key.
     **The process boundary (GPT review), and why it stops there.** The plugin makes the pytest process
     non-dumpable as well, and the verdict requires both processes guarded, so a template whose tests run the code
     under test as a subprocess (`subprocess.run([sys.executable, "-c", ...])`) and never import it keeps the token
-    and the pipe out of that code's reach (`/proc/<pytest>/mem`, `fd` and `environ` are closed to it; every test
-    module is imported at collection, before any patched code runs, so rewriting a test file later changes
-    nothing). That is the owner's choice of how to write the template's tests, not something the worker can
+    and the pipe out of that code's reach through `/proc` (`/proc/<pytest>/mem`, `fd` and `environ` are closed to
+    it; the Linux test checks those three paths only). It does **not** isolate files (GPT review round 2): the
+    child runs as the same user and shares the checkout with pytest, and test modules are imported at collection
+    but helpers imported inside a test, data fixtures and anything else read at test time are loaded later, so
+    the child can rewrite them before a later test reads them. The harness narrows this: it clears the write bits
+    on `tests/` for the run (a plain write fails) and hashes `tests/` before and after (a change left behind, or
+    modes left changed, fails the verdict as `tampered`). The remaining window: same-user code can chmod the files
+    back, change a fixture, and restore both before the run ends, and root ignores the modes; only a separate
+    test user would close it (point 2 below). Files outside `tests/` are not covered. That is the owner's choice of how to write the template's tests, not something the worker can
     enforce, and it is left there on purpose: (1) special-casing the tests' inputs still passes, so the AI
     self-check and the person who merges remain the gate either way and the visitor's note doesn't change;
     (2) giving the test files to another user would need root in the TEST sandbox for the upload and a test user
