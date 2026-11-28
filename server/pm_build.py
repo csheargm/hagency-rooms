@@ -204,9 +204,14 @@ class BuildOffer:
         return said
 
     def refund(self, jobs: trial_jobs.Jobs, job_id: str, job: dict) -> None:
-        """Give the build back on the day it was charged (marked on the job first: never twice)."""
-        if (day := jobs.mark_refunded(job_id)) and job.get("github_id") is not None:
-            self.build_usage().give_back(int(job["github_id"]), day)
+        """Give the build back on the day it was charged: the usage first (once per job id, in one write), then
+        the job marked. A crash between the two leaves the news unsaid, so the next round retries it and the
+        give-back is a no-op (nightly review: marking first could lose the refund for good)."""
+        if not job.get("charged") or job.get("refunded"):
+            return
+        if job.get("github_id") is not None:
+            self.build_usage().give_back(int(job["github_id"]), str(job["charged"]), job_id)
+        jobs.mark_refunded(job_id)
 
     async def relay_builds(self) -> None:
         while True:

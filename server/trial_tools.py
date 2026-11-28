@@ -74,13 +74,14 @@ class ToolLoop:
             return None
         if not self.budget.reserve(reserved):
             raise BuildStopped(trial_budget.TOKENS)
+        in_month = trial_budget.month(self.budget.clock())   # settled in the month reserved in (nightly review)
         await self.slot.acquire()
         spent = reserved                     # a failed call keeps its estimate: it may have cost
         try:
             message, spent = await self.ask(chat)
         finally:
             self.slot.release()
-            self.budget.settle(reserved, spent)
+            self.budget.settle(reserved, spent, in_month)
             self.used += spent
         return message
 

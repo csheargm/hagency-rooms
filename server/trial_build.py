@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 from common import sandbox
 from common.redact import inert
+from server import trial_budget
 from server import trial_build_config as config
 from server import trial_build_model
 from server import trial_github
@@ -171,8 +172,10 @@ def review_ask(d: Deps):
         reserved = trial_model.high_estimate(chat, trial_limits.number("TRIAL_MAX_TOKENS"))
         if not d.budget.reserve(reserved):
             raise trial_model.TrialModelError("the trial budget is used up")
+        in_month = trial_budget.month(d.budget.clock())   # settled in the month reserved in (nightly review)
         try:
-            return await trial_model.ask(chat, count=lambda used: d.budget.settle(reserved, used), model=trial_build_model.model())
+            return await trial_model.ask(chat, count=lambda used: d.budget.settle(reserved, used, in_month),
+                                         model=trial_build_model.model())
         except trial_model.TrialLimited as e:     # 429/402: pause, as for a build call (it was swallowed)
             d.budget.pause(e.retry_after or 900, f"Ollama answered {e.status} to a review")
             raise

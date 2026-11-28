@@ -112,7 +112,7 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   (replacing its in-process semaphore) and by every build model call; a waiting talk answer leaves a marker and builds
   never take the slot while one is fresh. The worker counts its tokens in its own month (`trial_budget.Budget`,
   `build-budget.json`), pausing at `TRIAL_MAX_SHARE` (0.7) of the plan or `TRIAL_MONTHLY_TOKENS`; a 429/402 pauses it.
-- **Caps** (counted by @pm when a job is queued, never given back): per GitHub account, the person's tier's `builds_day` and `builds_total` (`server/trial_tiers.py`; free: 3 and 10, so a
+- **Caps** (counted by @pm when a job is queued; given back only for the server's failures, below): per GitHub account, the person's tier's `builds_day` and `builds_total` (`server/trial_tiers.py`; free: 3 and 10, so a
   paid tier can raise them later); 20 a day
   for the server, bypassed by the operator's `TRIAL_BUILD_DEMO_USERS`; the queue holds 5; one job at a time per visitor;
   2 sandbox-hours a day (`TRIAL_SANDBOX_S_PER_DAY`), after which builds wait for 00:00 UTC.
@@ -128,6 +128,12 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   heartbeat (`paused`), and fails what waits as "paused"; it also publishes how many demo repos are free. @pm
   refuses before counting when builds are paused or every repo is someone else's. A build the server failed
   (`trial_build.REFUNDED`: budget, no repo, paused, off, restart, sandbox, GitHub, model, a crash) is given back.
+  The give-back is written first, keyed by job id in the same write as the counts (`trial_gate.Usage.give_back`),
+  then the job is marked: a crash between the two is retried on the next relay round as a no-op, never lost or
+  doubled (nightly review). Each model call reserves a high estimate that covers the tool schemas and earlier tool
+  calls' arguments, and is settled in the month it was reserved in. The estimate is 1 token per 2 characters sent,
+  plus the capped reply (`num_predict`): high for real text, not a strict bound for unusual text (e.g. random
+  bytes tokenise worse), so `TRIAL_MONTHLY_TOKENS` can be passed by a fraction of one call at most.
   One build request per person every 20 s; a failed GitHub age lookup is cached 10 minutes (independent review).
 - Builds are counted per GitHub account but the allowance comes from the Matrix user's tier: someone who links a
   different (30-day-old) GitHub account gets that account's fresh count. Accepted while only FREE exists; a paid tier
