@@ -22,7 +22,7 @@ from server.pm_chat import ONLY_MODERATORS
 from server.pm_implicit import TO_CONFIRM
 from server.pm_paused import no_reviewer_steps, num
 from server.pm_settings import NEED_POWER
-from server.pm_solo_code import UNREADABLE, update_line
+from server.pm_solo_code import OFF_MEANWHILE, UNREADABLE, update_line
 from server.pm_solo_rules import KEEP, REPO_CHANGED, SoloRules
 
 SOLO_TASK = solo_review.TASK_KIND
@@ -73,8 +73,9 @@ class Solo(SoloRules):
                 await self.say(rid, ALREADY_ON)
                 await self.offer_bypass(rid, sender, again=True)   # pm_solo_rules.py: unless already allowed
         else:
-            await self.ask_once(rid, sender, gen, QUESTION, {"kind": "solo", "repo": await room_state.repo_of(
-                self.client, rid)}, named)   # pm_chat.confirm: solo_confirmed, for the repo asked about only
+            now = await solo_review.read(self.client, rid)   # the very binding asked about: A → B → A asks again
+            await self.ask_once(rid, sender, gen, QUESTION, {"kind": "solo", "repo": now["bound"], "binding": now[
+                "binding_id"]}, named)   # pm_chat.confirm: solo_confirmed, for the repo asked about only
 
     async def solo_from_panel(self, room: MatrixRoom, user: str, value: str) -> str:
         """The panel's toggle: a click is the moderator's confirmation; off is anyone's."""
@@ -87,14 +88,14 @@ class Solo(SoloRules):
         return await self.solo_confirmed(room, user) or "ok"
 
     async def write_solo(self, rid: str, on: bool | None, change=None, repo=KEEP, ok: bool | None = None,
-                         asked=KEEP, for_repo: str | None = None, stale: str | None = None
-                         ) -> tuple[str | None, dict | None]:
+                         asked=KEEP, for_repo: str | None = None, stale: str | None = None,
+                         for_binding: str | None = None, offs: int | None = None) -> tuple[str | None, dict | None]:
         """Read and write the switch under the binding lock (nightly review: a rebind can't land between the two):
         (an error line or None, the state before). on/ok None and repo/asked KEEP keep them; an on/off given is a
         person's choice (no longer the default); change: recorded rulesets → new ones; for_repo: written only while that is the room's repo and the record's (GPT review:
         never another repo's GitHub part); stale: only while the record is still that repo's and it isn't the
         room's repo (a drop never erases the current repo's record). An unreadable room is never written (review:
-        the fail-closed "off, nothing recorded" read would erase the record)."""
+        the fail-closed "off, nothing recorded" read would erase the record). for_binding, offs: record_on's."""
         async with room_state.binding_lock(self):
             try:
                 before = await solo_review.read(self.client, rid, strict=True)
@@ -103,6 +104,9 @@ class Solo(SoloRules):
             if (for_repo and (before["bound"] != for_repo or before["repo"] not in (None, for_repo))
                     or stale and (before["repo"] != stale or before["bound"] == stale)):
                 return REPO_CHANGED, before
+            moved = for_binding and before["binding_id"] != for_binding   # A → B → A: another binding event
+            if moved or offs is not None and self.solo_offs(rid) != offs:      # switched off since it began
+                return (REPO_CHANGED if moved else OFF_MEANWHILE), before
             added = set(before["bypass_added"])
             resp = await self.client.room_put_state(rid, solo_review.SOLO_EVENT, solo_review.content(
                 before["on"] if on is None else on, sorted(change(added) if change else added),
@@ -114,17 +118,17 @@ class Solo(SoloRules):
             return NEED_POWER, before
         return f"⚠️ I couldn't save this room's settings: {room_safe(resp)}", before
 
-    async def solo_confirmed(self, room: MatrixRoom, sender: str, asked: object = KEEP, bypass: bool = False
-                             ) -> str | None:
+    async def solo_confirmed(self, room: MatrixRoom, sender: str, asked: object = KEEP, bypass: bool = False,
+                             binding: str | None = None) -> str | None:
         """Switch it on (after the 👍 or the panel's click; the moderator was checked just now) in a room with a
-        repo; asked: the repo the 👍 question was about (review: a rebind in between needs a new 👍). bypass: the
-        👍 answered the bypass question instead (pm_solo_rules.offer_bypass)."""
+        repo; asked, binding: the repo and binding event the 👍 question was about (review: a rebind in between,
+        even back to the same repo, needs a new 👍). bypass: the 👍 answered the bypass question instead."""
         if bypass:
-            return await self.bypass_confirmed(room, sender, asked)
-        rid = room.room_id
+            return await self.bypass_confirmed(room, sender, asked, binding)
+        rid, offs = room.room_id, self.solo_offs(room.room_id)   # an off from here on wins (record_on)
         repo = await room_state.repo_of(self.client, rid)
-        err = NO_REPO_YET if not repo else REPO_MOVED if asked is not KEEP and asked != repo else \
-            await self.record_on(rid, repo, confirm=True)   # on, for that repo, in one write (pm_solo_code)
+        err = NO_REPO_YET if not repo else REPO_MOVED if asked is not KEEP and (asked != repo or not binding) else \
+            await self.record_on(rid, repo, confirm=True, binding=binding, offs=offs)   # one write (pm_solo_code)
         err = REPO_MOVED if err == REPO_CHANGED else err   # rebound meanwhile: nothing switched on
         if err:
             await self.say(rid, err)
@@ -135,6 +139,7 @@ class Solo(SoloRules):
 
     async def solo_off(self, room: MatrixRoom, sender: str) -> str | None:
         rid = room.room_id
+        self.note_solo_off(rid)               # an enable already past its 👍 never writes on after this (record_on)
         if (self.pending.get(rid) or {}).get("kind") == "solo":
             self.pending.pop(rid, None)       # the question to switch it on is moot now
         err, before = await self.write_solo(rid, False)   # "ok" stays until what Hagency added is out (on_solo_result)

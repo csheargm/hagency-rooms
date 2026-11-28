@@ -37,7 +37,9 @@ class FakeClient:
 
     def bind(self, repo):
         content = room_state.content("assist", repo) if repo else room_state.unbound()
-        self.events[github.LEVEL_EVENT] = {"type": github.LEVEL_EVENT, "state_key": "", "sender": PM, "content": content}
+        self.binds = getattr(self, "binds", 0) + 1           # each binding is a new event, with its own id
+        self.events[github.LEVEL_EVENT] = {"type": github.LEVEL_EVENT, "state_key": "", "sender": PM, "content": content,
+                                           "event_id": f"$bind{self.binds}"}
 
     async def room_get_state(self, rid):
         if self.unreadable:
