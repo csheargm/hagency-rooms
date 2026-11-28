@@ -50,7 +50,9 @@ class Shape(unittest.TestCase):
 
     def test_encoded_slashes_never_stand_in_for_the_route(self):   # round 9
         for url in ("https://api.github.com/repos/o/r/branches%2Fmain%2Fprotection",
-                    "https://api.github.com/repos/o/r/branches/main%2Fprotection"):
+                    "https://api.github.com/repos/o/r/branches/main%2Fprotection",
+                    "https://api.github.com//repos/o/r/branches/main/protection",           # round 10
+                    "https://api.github.com/repos/o/r/bran\tches/main/protection"):
             with self.subTest(url=url):
                 self.assertEqual(shape.problem({**GOOD, "url": url}, PATH), "a url for something else")
 

@@ -32,6 +32,7 @@ def _status_checks_problem(req: object) -> str | None:
 
 
 API_ORIGIN = ("https", "api.github.com")
+CONTROL_END, DEL = 0x20, 0x7F                    # raw control characters (urlsplit quietly drops tabs)
 BRANCH_TAIL = 3                                  # "branches", <branch, one segment>, "protection"
 OWNER_REPO = 3                                   # "repos", owner, repo: GitHub may answer with another case there
 
@@ -43,7 +44,8 @@ def same_resource(url: str, path: str) -> bool:
         u = urllib.parse.urlsplit(url)
     except ValueError:                           # round 8: a url that won't parse is malformed, never a crash
         return False
-    if (u.scheme, u.netloc) != API_ORIGIN or u.query or u.fragment:
+    if (u.scheme, u.netloc) != API_ORIGIN or u.query or u.fragment or u.path.startswith("//") \
+            or any(ord(c) < CONTROL_END or ord(c) == DEL for c in url):   # round 10: never normalize a malformed url
         return False
     got, want = u.path.lstrip("/").split("/", OWNER_REPO), path.split("/", OWNER_REPO)
     # round 8: compare the decoded BYTES of "branches/<branch>/protection": a lossy text decode made bad bytes equal
