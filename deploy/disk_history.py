@@ -40,8 +40,10 @@ def du(path: Path) -> int:
         if out.returncode == 0:                           # a partial total would show as false growth tomorrow
             return int(out.stdout.split()[0])
     except (IndexError, ValueError):
-        pass
-    raise OSError(f"du {path}: {out.stderr.strip()[:200] or f'exit {out.returncode}'}")
+        pass                                              # no figure in its output: failed, said below
+    errors = len(out.stderr.splitlines())                 # never the text: it names files under ~/sandbox, and this
+    raise OSError(f"du {path}: exit {out.returncode}"     # goes to the journal and the operator's chat (nightly review)
+                  + (f", {errors} error{'s' * (errors != 1)}" if errors else ""))
 
 
 def measure_areas() -> tuple[dict[str, int | None], list[str]]:
@@ -70,22 +72,28 @@ def valid(entry: object) -> bool:
 
 
 def load(path: Path | None = None) -> list[dict]:
-    """The saved entries; a damaged row is skipped (the next write drops it), not fatal. Only a
-    regular file is read (never a link or a FIFO); anything else is an OSError."""
+    return load_counted(path)[0]
+
+
+def load_counted(path: Path | None = None) -> tuple[list[dict], int]:
+    """The saved entries and how many damaged rows were skipped (the next write drops them), never fatal.
+    Only a regular file is read (never a link or a FIFO); anything else is an OSError."""
     path = path or HISTORY                                # looked up at call time (tests point it elsewhere)
     if not path.exists() and not path.is_symlink():
-        return []
+        return [], 0
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise OSError(f"{path} isn't a regular file in a real folder")
-    entries = []
+    entries, skipped = [], 0
     for line in path.read_text(errors="replace").splitlines():
         try:
             entry = json.loads(line)
-        except ValueError:
-            continue
+        except (ValueError, RecursionError):              # deeply nested JSON too: one bad row never stops the guard
+            entry = None
         if valid(entry):
             entries.append(entry)
-    return entries
+        elif line.strip():
+            skipped += 1
+    return entries, skipped
 
 
 def trim(entries: list[dict], today: datetime.date) -> list[dict]:
@@ -159,9 +167,11 @@ def record(today: datetime.date, over: bool) -> tuple[list[str], list[str]]:
     print("disk areas: " + ", ".join(f"{k} {'?' if v is None else gb(v, sign=False)}" for k, v in sizes.items()))
     problems = [f"Couldn't measure: {', '.join(failed)}."] if failed else []
     try:
-        saved = load()
+        saved, skipped = load_counted()
     except OSError as e:                                  # today's figures still count; nothing is overwritten
         return notes([entry], today, over), problems + [f"Couldn't read the disk history: {e}"]
+    if skipped:
+        problems.append(f"Skipped {skipped} damaged row{'s' * (skipped != 1)} of the disk history.")
     entries = trim(saved + [entry], today)
     try:
         save(entries)

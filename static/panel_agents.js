@@ -230,6 +230,14 @@ function trialCard(t) {
   return `<section class="card"><h2>Server agent (free, limited)</h2><div class="set"><div>${what}<div class="hint">What you write to it goes to Ollama Cloud.</div></div>
     <button class="${t.on ? "" : "primary"}" data-a="trial" data-v="${t.on ? "again" : "start"}">${t.on ? "Open its chat" : "Start it"}</button></div>${pick}${buildPart(t.build)}</section>`;
 }
+// My Hagency's My agents (panel.html: personal). While the model picker has focus its card stays as it is (an open
+// list would close under the person); the cards around it still update (nightly review: the whole panel froze).
+function drawMine(pane, mine, trial, github) {
+  const pick = document.getElementById("trialmodel"), kept = pick === document.activeElement && pick && pick.closest("section");
+  if (!kept || kept.parentNode !== pane || !(trial && trial.on)) { pane.innerHTML = mine + trialCard(trial) + github; return; }
+  [...pane.childNodes].forEach(c => c === kept || c.remove());
+  kept.insertAdjacentHTML("beforebegin", mine); kept.insertAdjacentHTML("afterend", github);
+}
 // Builds (pm_build.build_view, ADR 0027): only while the server's trial-worker runs. The server agent fixes a seeded
 // issue in a Hagency demo repo inside a sandbox and opens a pull request; a person merges. News comes in this chat.
 function buildPart(b) {

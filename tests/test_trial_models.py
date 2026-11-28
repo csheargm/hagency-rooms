@@ -102,8 +102,8 @@ class Panel(unittest.TestCase):
         static = Path(__file__).resolve().parent.parent / "static"     # the card: panel_agents.js (My agents tab)
         page = (static / "panel.html").read_text() + (static / "panel_agents.js").read_text()
         self.assertIn('data-a="trial_model"', page)
-        self.assertIn('"trialmodel"]', page)          # kept while it's open, not redrawn under the person
-        self.assertIn('trialCard(s.trial)', page)
+        self.assertIn('function drawMine', page)       # kept while it's open (tests.test_trial_picker_focus)
+        self.assertIn('trialCard(trial)', page)
 
 
 class AskBody(unittest.IsolatedAsyncioTestCase):

@@ -64,6 +64,21 @@ class StaleRooms(Base):
             self.assertEqual(self.agent.history.get(("!trialdm", NEW)), None)  # never remembered either
         self.assertEqual(self.agent.usage.used(NEW), 1)                        # the first never reached the model
 
+    def test_a_rebound_room_never_sends_the_old_repos_turns_to_the_model(self):
+        """Nightly review: the room's earlier turns (a PR of the old repo, explained) went with every later question."""
+        self.enrol()
+        dm = self.client.rooms["!trialdm"]
+        with mock.patch.dict(os.environ, {"TRIAL_PER_VISITOR": "5"}), \
+                mock.patch.object(trial_reads, "pr_diff", mock.AsyncMock(return_value="SECRET-DIFF")):
+            self.run_(hear(self.agent, dm, message(NEW, "PR #3?")))
+            self.run_(hear(self.agent, dm, message(NEW, "and its tests?")))
+        self.assertIn("PR #3?", str(self.asked[-1]))                           # same repo: the turns go along
+        with mock.patch.dict(os.environ, {"TRIAL_PER_VISITOR": "5"}), \
+                mock.patch.object(trial_turn.room_state, "repo_of", mock.AsyncMock(return_value="other/repo")):
+            self.run_(hear(self.agent, dm, message(NEW, "hi again")))
+        self.assertEqual(len(self.asked), 3)
+        self.assertEqual([m["content"] for m in self.asked[-1] if m["role"] != "system"], ["hi again"])
+
     def test_at_start_rooms_its_visitors_left_are_left(self):
         self.enrol()
         self.agent.rooms["!old"] = [NEW]

@@ -97,6 +97,8 @@ Amended 2026-11-27 (owner): **anyone** may use it, now called the **Server agent
   replaced by Ollama's count after; a call whose estimate doesn't fit isn't made.
 - Answers run as their own tasks (at most 6 waiting), so Matrix sync never waits on the model; the visitor's
   membership (and the room's repo, for a PR) is checked again before a PR is read and before posting.
+  A visitor's remembered turns in a room are dropped when its repo changes (or can't be read): nothing said about
+  the old repo goes to the model with a later question there. Those turns stay in the room's own timeline.
 - The operator sets `OLLAMA_API_KEY` in `deploy/.env` to turn it on (the other settings have defaults).
 - Messages sent to it while @pm restarts are not answered (it starts from "now"; invites are still checked).
 - A visitor who has the PR's room is assumed to be allowed to read its repo, as with @pm's status board.
