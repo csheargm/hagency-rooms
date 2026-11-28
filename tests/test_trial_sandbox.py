@@ -3,6 +3,7 @@ is refused, the E2B calls ask for what the ADR says (checked against a stand-in 
 and the reaper kills what is old (a fake clock). Run: .venv/bin/python -m unittest tests.test_trial_sandbox"""
 import asyncio
 import datetime
+import inspect
 import sys
 import types
 import unittest
@@ -37,6 +38,14 @@ class Checks(unittest.TestCase):
         curl_timed_out = run(sandbox_fake.FakeSandboxes(probe_exit=28).create(sandbox.BUILD, "j"))
         with self.assertRaises(sandbox.SandboxError):
             run(sandbox.check_egress(curl_timed_out))
+
+    def test_the_probe_is_described_as_a_smoke_test_not_proof(self):
+        """GPT round 2, #10: a DNS or TLS failure on an open network gives the same curl exits."""
+        text = inspect.getsource(sandbox).lower()
+        self.assertNotIn("positively", text)
+        self.assertNotIn("plainly unreachable", text)
+        self.assertIn("smoke test", sandbox.check_egress.__doc__)
+        self.assertIn("not proof", text)
 
     def test_the_environment_holds_nothing_beyond_plain_settings(self):
         clean = run(sandbox_fake.FakeSandboxes(environ="PATH=/usr/bin\nHOME=/home/user\nLANG=C.UTF-8\n").create(sandbox.TEST, "j"))

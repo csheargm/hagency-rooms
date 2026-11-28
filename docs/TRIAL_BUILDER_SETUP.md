@@ -51,9 +51,12 @@ dashboard under **Templates**.
    - `src/__init__.py` (empty) and `src/calc.py`: `def add(a, b): return a - b`
    - `tests/test_calc.py`: `from src.calc import add` and `def test_add(): assert add(2, 3) == 5`
    - Stronger (ADR 0027, "The process boundary"): run the code in a child instead of importing it, so it can't
-     reach the test process: `out = subprocess.run([sys.executable, "-c", "from src.calc import add; print(add(2, 3))"],
+     reach the test process's memory or pipes (it still shares files with it: `tests/` is read-only for the run
+     and checked for changes afterwards, which a determined same-user child can undo, so this narrows rather than
+     closes the gap): `out = subprocess.run([sys.executable, "-c", "from src.calc import add; print(add(2, 3))"],
      capture_output=True, text=True)` then `assert out.stdout.strip() == "5"`. Keep expected values in the test code,
-     not in data files the code could rewrite.
+     not in data files the code could rewrite. Tests must not write inside `tests/` (it is read-only during the run);
+     use pytest's `tmp_path`.
    - Parametrized tests (or fixture `params`): add `tests/hagency-tests.txt` listing every test id, one per line, as
      `python -m pytest --collect-only -q tests` prints them in the template; without it such a template always fails.
    - The template's tests live in `tests/` and must pass once the issue is fixed with the fixed command (pytest on
