@@ -28,9 +28,13 @@ ROOT = "/home/user/repo"
 EGRESS_ALLOW = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
 PROBE_HOST = "example.com"                    # not allowed: it must not answer
 PROBE_CMD = f"curl -sS -o /dev/null -m 5 https://{PROBE_HOST}/"
-# curl's exits that mean "no route out" (resolve, connect, timeout, TLS cut, nothing back): only these pass.
-# Anything else (curl missing, a usage error, an answer) is inconclusive or open: refused (GPT review).
-BLOCKED_EXITS = {6, 7, 28, 35, 52, 56}
+# curl's exits that positively mean "refused" (resolve failed, connect refused or unreachable, TLS cut, closed
+# with nothing back, reset): only these pass. A timeout (curl's 28, or the probe hanging) proves nothing, since
+# a slow open network looks the same; it and anything else (curl missing, a usage error, an answer) is refused
+# (GPT review; nightly review: a timeout is inconclusive, so it fails closed).
+BLOCKED_EXITS = {6, 7, 35, 52, 56}
+PROBE_TIMEOUT_S = 15
+EGRESS_FAILED = "the sandbox's network check failed, so it was stopped for safety"
 ENV_CMD = "env"
 SAFE_ENV_RE = re.compile(r"^(PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|TERM|LANG|LC_[A-Z]+|HOSTNAME|_|"
                          r"PYTHON[A-Z_]*|PIP_[A-Z_]*|NODE_[A-Z_]*|NPM_CONFIG_[A-Z_]*|E2B_SANDBOX|E2B_SANDBOX_ID|"
@@ -147,14 +151,14 @@ def parse_capped(out: str) -> Result:
 
 
 async def check_egress(box) -> None:
-    """Refuse (SandboxError) unless a blocked host is plainly unreachable: a firewall that doesn't hold, or a
-    probe that can't tell, fails closed."""
+    """Refuse (SandboxError) unless a blocked host is positively refused: a firewall that doesn't hold, or a
+    probe that can't tell (one that times out or hangs), fails closed."""
     try:
-        probe = await box.run(PROBE_CMD, timeout=15)
+        probe = await box.run(PROBE_CMD, timeout=PROBE_TIMEOUT_S)
     except asyncio.TimeoutError:
-        return                    # it hung: unreachable, as it should be
+        raise SandboxError(EGRESS_FAILED) from None   # it hung: inconclusive, never proof of "blocked"
     if probe.exit_code not in BLOCKED_EXITS:
-        raise SandboxError("the sandbox's network check failed, so it was stopped for safety")
+        raise SandboxError(EGRESS_FAILED)
 
 
 async def check_clean(box) -> None:
