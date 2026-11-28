@@ -12,6 +12,7 @@ from nio import RoomGetStateResponse
 from common import github
 from common import room_state
 from server import trial_binding
+from server import trial_turn
 from tests.test_trial_agent import ME, NEW, Base, hear, message
 
 A1, B, A2 = ("acme/app", "$bind1"), ("other/repo", "$bind2"), ("acme/app", "$bind3")
@@ -46,7 +47,7 @@ class Rebinding(Base):
     def test_an_answer_isnt_posted_or_remembered_once_rebound_during_the_model_call(self):
         self.ask("about acme", A1)
         posts = len(self.posts)
-        self.ask("tell me more", A1, B)                             # asked under A1; B by the time it would post
+        self.ask("tell me more", A1, A1, B)                         # taken, checked after the wait; B at the post
         self.assertEqual(len(self.asked), 2)                       # the model was asked...
         self.assertEqual(len(self.posts), posts)                   # ...but nothing went to the rebound room
         self.assertEqual(self.agent.history[("!trialdm", NEW)][0]["content"], "about acme")
@@ -55,7 +56,7 @@ class Rebinding(Base):
     def test_a_rebind_back_to_the_same_repo_during_the_answer_still_stops_it(self):
         self.ask("about acme", A1)
         posts = len(self.posts)
-        self.ask("tell me more", A1, A2)                           # A → B → A while the model answered
+        self.ask("tell me more", A1, A1, A2)                       # A → B → A while the model answered
         self.assertEqual(len(self.posts), posts)
 
     def test_an_unreadable_binding_sends_no_earlier_turns_and_keeps_nothing(self):
@@ -66,6 +67,43 @@ class Rebinding(Base):
         self.assertEqual(self.sent(), ["still there?"])
         self.assertTrue(any(s.startswith("An answer") for s in self.said()[-1:]))   # answered, without the repo
         self.assertEqual(len(self.agent.history[("!trialdm", NEW)]), 2)            # and not remembered
+
+    def rebound_while_queued(self, text, now):
+        """`text` taken under A1 while another answer holds the slot; the room reads as `now` once it's free."""
+        binding, diffs = [A1], []
+
+        async def pr_diff(repo, n):
+            diffs.append((repo, n))
+            return "a diff"
+
+        async def go():
+            await self.agent.slot.acquire()           # another visitor's answer holds the one slot
+            await self.agent.on_message(self.dm, message(NEW, text))
+            for _ in range(3):
+                await asyncio.sleep(0)
+            binding[0] = now                          # @pm rebinds the room meanwhile
+            self.agent.slot.release()
+            await self.agent.drain()
+        read = mock.AsyncMock(side_effect=lambda *a: binding[0])
+        with mock.patch.object(trial_binding.room_state, "binding_ref", read), \
+             mock.patch.object(trial_turn.trial_reads, "pr_diff", pr_diff):
+            self.run_(go())
+        return diffs
+
+    def test_a_rebind_while_queued_reads_no_pr_and_asks_nothing(self):
+        posts = len(self.posts)
+        diffs = self.rebound_while_queued("what does PR #5 do?", B)
+        self.assertEqual((diffs, self.asked, len(self.posts)), ([], [], posts))   # never B's PR #5, never the model
+        self.assertEqual(self.agent.usage.used(NEW), 0)                         # and not counted
+
+    def test_a_to_b_to_a_while_queued_is_still_a_rebind(self):
+        diffs = self.rebound_while_queued("what does PR #5 do?", A2)
+        self.assertEqual((diffs, self.asked), ([], []))
+
+    def test_unchanged_while_queued_it_reads_the_pr_and_answers(self):
+        diffs = self.rebound_while_queued("what does PR #5 do?", A1)
+        self.assertEqual(diffs, [("acme/app", 5)])
+        self.assertEqual(len(self.asked), 1)
 
 
 class BindingRef(unittest.TestCase):
@@ -85,6 +123,12 @@ class BindingRef(unittest.TestCase):
         self.assertNotEqual(first, again)
         forged = asyncio.run(room_state.binding_ref(self.state(bound("$9", sender=NEW)), "!r"))
         self.assertEqual(forged, (None, None))                     # only @pm's binding counts
+
+    def test_a_bound_repo_with_no_event_id_is_unreadable(self):
+        pm = room_state.pm_id(SimpleNamespace(user_id=ME))
+        ev = {"type": github.LEVEL_EVENT, "state_key": "", "sender": pm, "content": room_state.content("off", "acme/app")}
+        with self.assertRaises(room_state.StateUnreadable):
+            asyncio.run(room_state.binding_ref(self.state(ev), "!r"))
 
     def test_an_unreadable_room_raises(self):
         client = SimpleNamespace(user_id=ME, room_get_state=mock.AsyncMock(return_value="error"))

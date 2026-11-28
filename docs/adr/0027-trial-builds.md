@@ -153,8 +153,10 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   finds the lock held exits 1, so `restart: on-failure` retries it (Docker's backoff) until the old one is gone;
   "not configured" alone exits 0 and stays stopped.
 - A demo repo counts as free for @pm only if the Trial App's installation reaches it; a build that finds no seeded
-  issue gives its lease back at once and tries the next free repo in the same request. An empty repo is passed over
-  by leases and by the heartbeat's free count for `EMPTY_RECHECK_S` (15 min; kept in the worker's memory, so a
+  issue tries the next free repo in the same request, and gives that lease back at once unless the lease opened a PR:
+  a lease that did is kept, so a later recycle never closes a trial PR the visitor still has open or deletes its
+  branch (GPT review); it ends as usual once those PRs are closed or the lease runs out. An empty repo is passed
+  over by leases (the visitor's own included) and by the heartbeat's free count for `EMPTY_RECHECK_S` (15 min; kept in the worker's memory, so a
   restart looks again), and when no repo has work the build fails as `no_issue`, which is given back (GPT review:
   one empty repo starved the pool and charged the visitor). Residual: a free count read from GitHub before a repo
   is found empty can still admit one build, which then fails and is given back.
