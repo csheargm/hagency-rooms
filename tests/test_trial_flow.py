@@ -56,7 +56,7 @@ class TrialBase(Base):
                                                budget=trial_budget.Budget(folder / "b.json", fetch=no_balance))
         self.lp.trial.started_ms = 0
         self.lp.addressed_text = lambda event, room=None: None
-        repo = mock.patch.object(trial_turn.room_state, "repo_of", mock.AsyncMock(return_value=None))
+        repo = mock.patch.object(trial_turn.trial_binding.room_state, "binding_ref", mock.AsyncMock(return_value=(None, None)))
         repo.start()
         self.addCleanup(repo.stop)
 

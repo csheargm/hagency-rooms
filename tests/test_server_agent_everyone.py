@@ -127,7 +127,7 @@ class OwnerWithAgents(TrialBase):
         left = 3000                                                    # enough for a short question, not this one
         self.lp.trial.usage.reserve_tokens(NEW, trial_limits.number("TRIAL_VISITOR_TOKENS") - left, False)
         read = mock.AsyncMock(return_value="diff")
-        with mock.patch.object(trial_turn.room_state, "repo_of", mock.AsyncMock(return_value="acme/app")), \
+        with mock.patch.object(trial_turn.trial_binding.room_state, "binding_ref", mock.AsyncMock(return_value=("acme/app", "$bind"))), \
                 mock.patch.object(trial_turn.trial_reads, "pr_diff", read):
             self.run_(hear(self.lp.trial, dm, message(NEW, "what does PR #3 change? " + "x" * 3900)))
         read.assert_not_awaited()
@@ -139,7 +139,7 @@ class OwnerWithAgents(TrialBase):
         dm = self.accept()
         self.lp.trial.usage.reserve_tokens(NEW, trial_limits.number("TRIAL_VISITOR_TOKENS"), False)   # the day spent
         read = mock.AsyncMock(return_value="diff")
-        with mock.patch.object(trial_turn.room_state, "repo_of", mock.AsyncMock(return_value="acme/app")), \
+        with mock.patch.object(trial_turn.trial_binding.room_state, "binding_ref", mock.AsyncMock(return_value=("acme/app", "$bind"))), \
                 mock.patch.object(trial_turn.trial_reads, "pr_diff", read):
             self.run_(hear(self.lp.trial, dm, message(NEW, "what does PR #3 change?")))
         read.assert_not_awaited()

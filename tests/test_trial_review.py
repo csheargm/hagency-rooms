@@ -52,11 +52,12 @@ class StaleRooms(Base):
 
     def test_a_pr_answer_isnt_posted_once_the_rooms_repo_changed(self):
         self.enrol()
-        for repos, asked in ((["acme/app", "other/repo"], 0),                  # rebound while GitHub answered
-                             (["acme/app", "acme/app", "other/repo"], 1)):     # rebound while the model answered
+        a, b = ("acme/app", "$bind"), ("other/repo", "$bind2")
+        for repos, asked in (([a, b], 0),                                      # rebound while GitHub answered
+                             ([a, a, b], 1)):                                  # rebound while the model answered
             seq = iter(repos)
             self.asked.clear()
-            with mock.patch.object(trial_turn.room_state, "repo_of", mock.AsyncMock(side_effect=lambda *a: next(seq))), \
+            with mock.patch.object(trial_turn.trial_binding.room_state, "binding_ref", mock.AsyncMock(side_effect=lambda *a: next(seq))), \
                     mock.patch.object(trial_reads, "pr_diff", mock.AsyncMock(return_value="diff")):
                 self.run_(hear(self.agent, self.client.rooms["!trialdm"], message(NEW, "PR #3?")))
             self.assertEqual(len(self.asked), asked)
@@ -74,7 +75,7 @@ class StaleRooms(Base):
             self.run_(hear(self.agent, dm, message(NEW, "and its tests?")))
         self.assertIn("PR #3?", str(self.asked[-1]))                           # same repo: the turns go along
         with mock.patch.dict(os.environ, {"TRIAL_PER_VISITOR": "5"}), \
-                mock.patch.object(trial_turn.room_state, "repo_of", mock.AsyncMock(return_value="other/repo")):
+                mock.patch.object(trial_turn.trial_binding.room_state, "binding_ref", mock.AsyncMock(return_value=("other/repo", "$bind2"))):
             self.run_(hear(self.agent, dm, message(NEW, "hi again")))
         self.assertEqual(len(self.asked), 3)
         self.assertEqual([m["content"] for m in self.asked[-1] if m["role"] != "system"], ["hi again"])
