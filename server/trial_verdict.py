@@ -2,15 +2,18 @@
 
 The worker never believes an exit code or a report file the patched code could write. Instead:
   - the tests that must pass are read HERE, from the pristine template's test files (which a patch can't
-    change: trial_patch refuses test paths), by parsing them, never running them;
+    change: trial_patch refuses test paths), by parsing them or the template's MANIFEST, never running them;
   - in the sandbox, server/trial_harness.py is the PARENT of the fixed test command: it takes a one-run HMAC
     key from a file and deletes it before the tests start, collects each test's outcome from a pipe (with a
     token) through our plugin, and prints one signed line;
-  - here: exactly one line with the right HMAC and nonce, every expected test reported passed, nothing
-    failed, skipped, malformed or left running, exit 0. Anything missing, unparseable or contradictory FAILS.
-What remains forgeable (stated to visitors, see VISITOR_NOTE): code under test runs in the same process
-as the tests, so code written to cheat (e.g. finding the token and pipe, or special-casing the test's
-inputs) can still make tests report passing; the cheat has to be in the diff, which the AI self-check and a
+  - here: exactly one line with the right HMAC and nonce, every expected test (exact id) reported passed in
+    its setup, call and teardown, the session reported finished, nothing failed, skipped, malformed or left
+    running, exit 0. Anything missing, unparseable or contradictory FAILS.
+What remains forgeable (stated to visitors, see VISITOR_NOTE): code under test that a template test imports
+runs in the same process as the tests, so code written to cheat (e.g. finding the token and pipe, or
+special-casing the test's inputs) can still make tests report passing. A template whose tests run the code as a
+subprocess (and never import it) keeps the token and pipe out of its reach (the plugin makes pytest
+non-dumpable), but special-casing the inputs still works; the cheat has to be in the diff, which the AI self-check and a
 person read before merging. A sandbox user with root (sudo) could also read the harness's memory.
 """
 import ast
@@ -20,7 +23,6 @@ import hashlib
 import hmac
 import json
 import logging
-import re
 import secrets
 import shlex
 from dataclasses import dataclass, field
@@ -37,7 +39,9 @@ MAX_RESULTS = 2000
 MARGIN_S = 30                            # the sandbox command's timeout beyond the harness's own
 NO_TESTS = 5                             # pytest: nothing was collected
 TEST_DIR = "tests/"
-PARAM_RE = re.compile(r"\[.*\]$")
+# The template's exact test ids, one per line (`pytest --collect-only -q` on the template), when it has
+# parametrized tests or fixture params: each case must then be reported. A patch can't touch it (tests/).
+MANIFEST = TEST_DIR + "hagency-tests.txt"
 VISITOR_NOTE = ("reported passing; code under test could still fake that, so the AI self-check and a person "
                 "read the change before it is merged")
 
@@ -79,8 +83,17 @@ def tests_in(path: str, source: bytes) -> set:
     return found
 
 
+def manifest_ids(data: bytes) -> set:
+    lines = (line.strip() for line in data.decode("utf-8", "replace").splitlines())
+    return {line for line in lines if line and not line.startswith("#")}
+
+
 def expected_tests(pristine: dict) -> set:
-    """Every test the template defines ({path: (mode, bytes)}): each must be reported passed."""
+    """Every test the template defines ({path: (mode, bytes)}), by exact id: each must be reported passed. The
+    manifest, if the template has one; else the test functions parsed from its test files, which a parametrized
+    test (ids like `name[1]`) never matches, so such a template fails closed until it adds the manifest."""
+    if MANIFEST in pristine:
+        return manifest_ids(pristine[MANIFEST][1])
     return set().union(*(tests_in(p, d) for p, (_, d) in pristine.items() if is_test_file(p)))
 
 
@@ -106,7 +119,8 @@ def parse(out: str, run: Run) -> dict | None:
 def ran_at_all(v: dict) -> bool:
     code = v.get("exit")
     return (isinstance(code, int) and code != NO_TESTS and code < 126 and not v.get("timeout")
-            and not v.get("overflow") and isinstance(v.get("results"), dict) and bool(v["results"]))
+            and v.get("finished") is True and not v.get("overflow")
+            and isinstance(v.get("results"), dict) and bool(v["results"]))
 
 
 def judge(v: dict | None, expected: set, need_guard: bool = True) -> str | None:
@@ -120,7 +134,7 @@ def judge(v: dict | None, expected: set, need_guard: bool = True) -> str | None:
         if need_guard:
             return "tests_unrun"
     results = v["results"]
-    reported = {PARAM_RE.sub("", n) for n, outcome in results.items() if outcome == "passed"}
+    reported = {n for n, outcome in results.items() if outcome == "passed"}   # exact ids (review: no suffix strip)
     if (v.get("bad") or v.get("lingering") or v["exit"] != 0 or expected - reported
             or any(outcome != "passed" for outcome in results.values())):
         return "tests_failed"     # a failure, a forged or stray line, a test missing, or exit and results disagree

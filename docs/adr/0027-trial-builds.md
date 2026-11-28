@@ -62,14 +62,30 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
     HMAC key from an uploaded file and deletes it before the tests start, makes itself non-dumpable (prctl), gives
     the test process its stdout/stderr only to /dev/null, collects each test's outcome from our pytest plugin
     (`trial_harness_plugin.py`) over a pipe with a per-run token, and prints one HMAC-signed line with the run's
-    nonce. Pass only if: exactly one correctly signed line, every expected test reported passed, nothing failed,
-    skipped, malformed or left holding the pipe, exit 0. Anything missing, unparseable or contradictory fails.
+    nonce. Pass only if: exactly one correctly signed line, every expected test reported passed by its exact id in
+    its setup, call and teardown, the session reported finished, nothing failed, skipped, malformed or left
+    holding the pipe, exit 0. Anything missing, unparseable or contradictory fails. Expected ids are the parsed
+    test functions, or, when the template has `tests/hagency-tests.txt` (its `pytest --collect-only -q` ids; a
+    patch can't touch `tests/`), exactly those: a parametrized case is never stood in for by another, so a
+    template with parametrized tests or fixture params needs that file or always fails (GPT review).
     **What remains forgeable**, said to the visitor ("the tests reported passing; code written to cheat could
     still fake that, so a person reads the change before merging") and in the PR's self-check: the code under test
     runs in the same process as the tests, so code written to cheat (finding the token and the pipe in its own
     process, special-casing the tests' inputs, rewriting a later test file on disk before pytest imports it) can
     still make tests report passing; such a cheat has to be in the diff, under `src/`, which the AI self-check and
     the person who merges read. If the sandbox user can `sudo`, it could also read the harness's memory and key.
+    **The process boundary (GPT review), and why it stops there.** The plugin makes the pytest process
+    non-dumpable as well, and the verdict requires both processes guarded, so a template whose tests run the code
+    under test as a subprocess (`subprocess.run([sys.executable, "-c", ...])`) and never import it keeps the token
+    and the pipe out of that code's reach (`/proc/<pytest>/mem`, `fd` and `environ` are closed to it; every test
+    module is imported at collection, before any patched code runs, so rewriting a test file later changes
+    nothing). That is the owner's choice of how to write the template's tests, not something the worker can
+    enforce, and it is left there on purpose: (1) special-casing the tests' inputs still passes, so the AI
+    self-check and the person who merges remain the gate either way and the visitor's note doesn't change;
+    (2) giving the test files to another user would need root in the TEST sandbox for the upload and a test user
+    without sudo, and E2B's `user` can usually `sudo`, which voids any same-machine boundary (checked at launch,
+    below); (3) moving the assertions out of the sandbox entirely would need a protocol per template. Templates
+    that import `src/` in their tests keep today's in-process residual risk.
     A template test that is skipped counts as not passed (seed the template without skips).
   - Every sandbox is killed in `finally`; a reaper kills any of ours older than 20 min (metadata `hagency=trial-build`),
     and all of them when the worker starts or is switched off.
@@ -157,7 +173,13 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   command under the harness. Exiting 0 at import, a faked report or a printed verdict no longer pass (the verdict
   above), but changed source written to cheat can still make tests report passing: the reviewer and the person
   who merges are the last check, and the PR says it was written by AI in a sandbox.
-- Before launch (R6): an end-to-end run on a real demo repo (claim, PR, review, ready), a live check that the egress probe
-  fails closed on E2B, and measuring the chosen model's tool calling on the seeded issues (`TRIAL_BUILD_MODEL`), so a
+- Before launch (R6): an end-to-end run on a real demo repo (claim, PR, review, ready); a live check that the egress probe
+  fails closed on E2B; **verifying E2B's provider-side egress policy itself on the deployed template** (GPT review:
+  the curl probe is only a smoke test, since a TLS or DNS failure on an open network looks like a refusal to it,
+  and a firewall that silently drops looks like a timeout and refuses every build): from a BUILD sandbox, an
+  allowed index answers, and other hosts by name and by raw IP (HTTP and HTTPS, plus DNS to a resolver other than
+  E2B's) get nothing back, and the sandbox's network settings show `deny_out`/`allow_out` as sent; whether `sudo -n
+  true` works as `user` in a TEST sandbox (if it does, the process boundary above is void; note it in the setup
+  doc); and measuring the chosen model's tool calling on the seeded issues (`TRIAL_BUILD_MODEL`), so a
   weak model isn't mistaken for a broken flow.
 - What the owner creates is listed in `docs/TRIAL_BUILDER_SETUP.md`.
