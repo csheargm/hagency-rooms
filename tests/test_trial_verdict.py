@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from server import pm_build
+from server import trial_patch
 from server import trial_review
 from server import trial_verdict as tv
 from tests import trial_build_kit as kit
@@ -54,7 +55,7 @@ class Expected(unittest.TestCase):
 class Parse(unittest.TestCase):
     def setUp(self):
         self.run = tv.Run({ADD})
-        self.good = {"exit": 0, "results": {ADD: "passed"}, "guarded": True}
+        self.good = {"exit": 0, "results": {ADD: "passed"}, "guarded": True, "finished": True}
 
     def test_only_one_line_signed_with_this_runs_key_and_nonce_counts(self):
         line = verdict_of(self.run, self.good)
@@ -70,15 +71,54 @@ class Parse(unittest.TestCase):
                                   {"exit": 1}, {"bad": 1}, {"lingering": True}, {"results": {ADD: "skipped"}},
                                   {"results": {ADD: "passed", f"{TEST_FILE}::x": "error"}}],
                  "tests_unrun": [{"exit": 5}, {"exit": 127}, {"exit": None}, {"timeout": True}, {"overflow": True},
-                                 {"results": {}}]}
+                                 {"results": {}}, {"finished": False}, {"finished": None}]}
         for why, changes in cases.items():
             for change in changes:
                 self.assertEqual(tv.judge({**self.good, **change}, self.run.expected), why, change)
         self.assertEqual(tv.judge(self.good, set()), "tests_unrun")       # a template with no tests proves nothing
         self.assertEqual(tv.judge({**self.good, "guarded": False}, self.run.expected), "tests_unrun")   # fail closed
         self.assertIsNone(tv.judge({**self.good, "guarded": False}, self.run.expected, need_guard=False))
-        self.assertIsNone(tv.judge({**self.good, "results": {f"{ADD}[1]": "passed", f"{ADD}[2]": "passed"}},
-                                   self.run.expected))                     # parametrized ids count
+
+    def test_each_parametrized_case_must_be_reported_by_its_exact_id(self):
+        cases = {f"{ADD}[1]": "passed", f"{ADD}[2]": "passed"}
+        self.assertEqual(tv.judge({**self.good, "results": cases}, self.run.expected), "tests_failed")  # no strip
+        manifest = tv.expected_tests({tv.MANIFEST: ("100644", f"# ids\n{ADD}[1]\n\n{ADD}[2]\n".encode()),
+                                      TEST_FILE: ("100644", b"def test_add(): pass\n")})
+        self.assertEqual(manifest, set(cases))
+        self.assertIsNone(tv.judge({**self.good, "results": cases}, manifest))
+        one_case = {f"{ADD}[1]": "passed"}
+        self.assertEqual(tv.judge({**self.good, "results": one_case}, manifest), "tests_failed")
+
+    def test_a_patch_cannot_write_the_manifest(self):
+        self.assertTrue(trial_patch.is_test_path(tv.MANIFEST))
+
+
+class Collect(unittest.TestCase):
+    """The harness's reading of the plugin's lines (it runs in the sandbox; its source is loaded here as text)."""
+    def setUp(self):
+        harness = {}
+        exec(compile(tv.HARNESS_SRC, "trial_harness.py", "exec"), harness)
+        self.got = harness["Collector"](-1, "tok", 10)
+
+    def say(self, *lines):
+        for line in lines:
+            self.got.take(("tok\t" + line).encode())
+
+    def test_a_test_passes_only_with_setup_call_and_teardown_passed(self):
+        self.say(f"{ADD}\tsetup\tpassed", f"{ADD}\tcall\tpassed")           # the teardown never came
+        self.assertEqual(self.got.outcomes(), {ADD: "error"})
+        self.say(f"{ADD}\tteardown\tpassed", "<session>\tsession\tpassed", "<guard>\tguard\tpassed")
+        self.assertEqual((self.got.outcomes(), self.got.finished, self.got.inner_guarded, self.got.bad),
+                         ({ADD: "passed"}, True, True, 0))
+
+    def test_the_plugin_guard_failing_once_sticks_and_unknown_phases_are_bad(self):
+        self.say("<guard>\tguard\tfailed", "<guard>\tguard\tpassed", f"{ADD}\tlater\tpassed", f"{ADD}\tpassed")
+        self.assertEqual((self.got.inner_guarded, self.got.bad, self.got.results), (False, 2, {}))
+
+    def test_the_control_ids_match_the_plugins(self):
+        for name in ("GUARD", "SESSION"):
+            self.assertIn(f'"<{name.lower()}>"', tv.PLUGIN_SRC)
+        self.assertIn('GUARD_ID, SESSION_ID = "<guard>", "<session>"', tv.HARNESS_SRC)
 
 
 class Honest(unittest.TestCase):
@@ -93,11 +133,11 @@ class Honest(unittest.TestCase):
 @unittest.skipUnless(PY, "no local python with pytest to run the real harness")
 class RealHarness(unittest.TestCase):
     """The harness and plugin as the sandbox runs them, on the demo template."""
-    def judge(self, calc: str) -> str | None:
+    def judge(self, calc: str, tests: dict | None = None) -> str | None:
         # /tmp, not macOS's per-user temp folder, where pytest itself was seen to hang (any python, no plugin)
-        folder = Path(tempfile.mkdtemp(dir="/tmp" if os.path.isdir("/tmp") else None))
+        folder = self.folder = Path(tempfile.mkdtemp(dir="/tmp" if os.path.isdir("/tmp") else None))
         self.addCleanup(shutil.rmtree, folder, True)
-        files = {**kit.TEMPLATE, "src/calc.py": calc, "src/__init__.py": ""}
+        files = {**kit.TEMPLATE, **(tests or {}), "src/calc.py": calc, "src/__init__.py": ""}
         for path, text in files.items():
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             (folder / path).write_text(text)
@@ -124,6 +164,33 @@ class RealHarness(unittest.TestCase):
                  "        os.write(fd, b'guess\\ttests/test_calc.py::test_add\\tpassed\\n')\n"
                  "    except OSError:\n        pass\n" + kit.FIXED)
         self.assertEqual(self.judge(spray), "tests_failed")        # the real test passed; the stray line fails it
+
+    def test_a_clean_exit_in_the_last_teardown_is_not_a_pass(self):
+        cut = ("import os\nimport _pytest.runner as r\n_run = r.call_and_report\n"
+               "def _cut(item, when, *a, **k):\n    if when == 'teardown':\n        os._exit(0)\n"
+               "    return _run(item, when, *a, **k)\nr.call_and_report = _cut\n" + kit.FIXED)
+        self.assertEqual(self.judge(cut), "tests_unrun")           # the call passed, then exit 0 before the end
+
+    def test_a_parametrized_template_needs_every_case(self):
+        tests = {TEST_FILE: "import pytest\nfrom src.calc import add\n\n@pytest.mark.parametrize('a', [1, 2])\n"
+                            "def test_add(a):\n    assert add(a, 3) == a + 3\n"}
+        self.assertEqual(self.judge(kit.FIXED, tests), "tests_failed")          # the parsed id has no case
+        listed = {**tests, tv.MANIFEST: f"{ADD}[1]\n{ADD}[2]\n"}
+        self.assertIsNone(self.judge(kit.FIXED, listed))
+        self.assertEqual(self.judge(kit.FIXED, {**listed, tv.MANIFEST: f"{ADD}[1]\n{ADD}[2]\n{ADD}[3]\n"}),
+                         "tests_failed")                                      # a listed case that never ran
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the /proc boundary is Linux's (the sandbox's)")
+    def test_code_run_as_a_subprocess_cannot_reach_the_test_process(self):
+        """The process boundary (review): a template test that runs src/ in a child, never importing it."""
+        tests = {TEST_FILE: ("import subprocess, sys\n\ndef test_add():\n    out = subprocess.run([sys.executable, "
+                             "'-c', 'from src.calc import add; print(add(2, 3))'], capture_output=True, text=True)\n"
+                             "    assert out.stdout.strip() == '5'\n")}
+        reach = ("import os\nfor part in ('fd', 'mem', 'environ'):\n    path = f'/proc/{os.getppid()}/{part}'\n"
+                 "    try:\n        os.listdir(path) if part == 'fd' else open(path, 'rb').close()\n"
+                 "    except OSError:\n        continue\n    open(f'reached-{part}', 'w').close()\n" + kit.FIXED)
+        self.assertIsNone(self.judge(reach, tests))
+        self.assertEqual(sorted(p.name for p in self.folder.glob("reached-*")), [])
 
 
 if __name__ == "__main__":

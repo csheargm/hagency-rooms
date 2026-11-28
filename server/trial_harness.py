@@ -6,7 +6,9 @@ It is the parent of the test run, so the verdict channel is outside the process 
   2. makes itself non-dumpable (prctl), so a same-user process can't read the key from its memory;
   3. runs the template's fixed test command as a child, with our pytest plugin (trial_harness_plugin.py)
      and a random token on a pipe the child is told about only by fd number; the child's stdout and stderr
-     go nowhere, so it can't write the verdict line;
+     go nowhere, so it can't write the verdict line. The plugin makes the test process non-dumpable too and
+     says so; "guarded" is true only if both are. A test passes only with setup, call and teardown reported
+     passed, and the run only if the plugin saw the session finish;
   4. prints one line: MARK, the results (base64 JSON) and their HMAC. A line without the right HMAC is
      refused by the worker: writing to the output file or a fake report proves nothing.
 Standard library only, imported up front (the child can't swap a module in later).
@@ -26,6 +28,9 @@ import threading
 
 PLUGIN = "hagency_verdict_plugin"
 RANK = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
+TEST_PHASES = frozenset({"setup", "call", "teardown"})
+PHASES = TEST_PHASES | {"collect", "guard", "session"}
+GUARD_ID, SESSION_ID = "<guard>", "<session>"    # trial_harness_plugin.GUARD / SESSION (it can't import us)
 PR_SET_DUMPABLE = 4
 LINGER_S = 5                     # after the child ends, how long its pipe may stay open
 MAX_LINE = 4096
@@ -47,19 +52,42 @@ def undumpable() -> bool:
 
 
 class Collector:
-    """Reads the child's result pipe: lines with the token and a known outcome count, anything else is `bad`."""
+    """Reads the child's result pipe ("token, nodeid, phase, outcome" lines from trial_harness_plugin.py): lines with
+    the token, a known phase and a known outcome count, anything else is `bad`. A test counts as passed only once its
+    setup, call and teardown all passed; the plugin's guard line and the session's end are kept apart (review)."""
     def __init__(self, fd: int, token: str, max_results: int) -> None:
         self.fd, self.token, self.max = fd, token, max_results
-        self.results, self.bad, self.overflow = {}, 0, False
+        self.results, self.phases, self.bad, self.overflow = {}, {}, 0, False
+        self.inner_guarded, self.finished = None, False
+
+    def control(self, nodeid: str, phase: str, outcome: str) -> bool:
+        if (nodeid, phase) == (GUARD_ID, "guard"):
+            self.inner_guarded = outcome == "passed" and self.inner_guarded is not False
+        elif (nodeid, phase) == (SESSION_ID, "session"):
+            self.finished = True
+        else:
+            return False
+        return True
 
     def take(self, line: bytes) -> None:
         parts = line.decode("utf-8", "replace").split("\t")
-        if len(parts) != 3 or not hmac.compare_digest(parts[0], self.token) or parts[2] not in RANK or not parts[1]:
+        if (len(parts) != 4 or not hmac.compare_digest(parts[0], self.token) or not parts[1]
+                or parts[2] not in PHASES or parts[3] not in RANK):
             self.bad += 1
+        elif self.control(*parts[1:]):
+            return
         elif parts[1] not in self.results and len(self.results) >= self.max:
             self.overflow = True
-        elif RANK[parts[2]] >= RANK.get(self.results.get(parts[1], "passed"), 0):
-            self.results[parts[1]] = parts[2]        # a test's worst outcome wins
+        else:
+            node, phase, outcome = parts[1:]
+            self.phases.setdefault(node, set()).add(phase)
+            if RANK[outcome] >= RANK.get(self.results.get(node, "passed"), 0):
+                self.results[node] = outcome         # a test's worst outcome wins
+
+    def outcomes(self) -> dict:
+        """Each test's worst outcome; one that passed without all of setup, call and teardown is an error."""
+        return {n: ("error" if o == "passed" and self.phases.get(n) != TEST_PHASES else o)
+                for n, o in self.results.items()}
 
     def read(self) -> None:
         buf = b""
@@ -114,8 +142,9 @@ def main(argv: list) -> None:
     with open(os.path.join(plugin_dir, PLUGIN + ".py"), "w") as f:
         f.write(args["plugin"])
     code, timed_out, lingering, got = run_child(args, plugin_dir, secrets.token_hex(16))
-    verdict = {"nonce": args["nonce"], "exit": code, "timeout": timed_out, "lingering": lingering, "guarded": guarded,
-               "results": got.results, "bad": got.bad, "overflow": got.overflow}
+    verdict = {"nonce": args["nonce"], "exit": code, "timeout": timed_out, "lingering": lingering,
+               "finished": got.finished, "guarded": guarded and got.inner_guarded is True,   # both processes
+               "results": got.outcomes(), "bad": got.bad, "overflow": got.overflow}
     body = base64.b64encode(json.dumps(verdict).encode()).decode()
     if len(body) > args["max_bytes"]:
         verdict.update(results={}, overflow=True)

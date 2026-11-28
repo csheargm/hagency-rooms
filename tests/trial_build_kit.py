@@ -85,7 +85,8 @@ def signed_verdict(box, args: dict, outcome: str = "passed", **over) -> str:
     key = box.files.pop(args["key_file"])                   # the harness deletes it first thing
     tests = trial_verdict.expected_tests({p: ("100644", d) for p, d in box.files.items()})
     verdict = {"nonce": args["nonce"], "exit": 0 if outcome == "passed" else 1, "timeout": False, "lingering": False,
-               "guarded": True, "results": {t: outcome for t in tests}, "bad": 0, "overflow": False, **over}
+               "finished": True, "guarded": True, "results": {t: outcome for t in tests}, "bad": 0, "overflow": False,
+               **over}
     body = base64.b64encode(json.dumps(verdict).encode()).decode()
     return f"{args['mark']} {body} {trial_verdict.sign(key, body)}"
 
