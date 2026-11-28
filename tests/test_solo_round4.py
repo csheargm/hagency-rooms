@@ -56,7 +56,11 @@ class PreFixMerge(version_gate.Gate):
             with self.subTest(code=code["time"]):
                 self.codes["cx-agent"], self.said[:] = code, []
                 item = self.approved(False)
-                self.assertEqual(item["stage"] == "stopped" and not self.tasks("merge"), held)
+                self.assertEqual(item["stage"] == "stopped", held)
+                # GPT round 5: the fixed build must actually get a merge task, not just "not stopped"
+                self.assertEqual(len(self.tasks("merge")), 0 if held else 1)
+                if not held:
+                    self.assertIs(self.tasks("merge")[-1]["solo"], True)
 
 
 class WithEventIds(Base):
