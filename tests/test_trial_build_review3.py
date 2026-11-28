@@ -194,7 +194,7 @@ class GPTOnTheFixes(BuildBase):
         day = usage.take(7)
         now[0] += 86400
         usage.take(7)
-        usage.give_back(7, day)
+        usage.give_back(7, day, "job1")
         self.assertEqual(usage.counts(7), (1, 1, 1))
 
     def test_admission_uses_the_heartbeat_under_the_queue_lock(self):

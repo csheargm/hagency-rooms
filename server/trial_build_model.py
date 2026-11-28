@@ -75,5 +75,5 @@ async def ask(chat: list[dict], session: aiohttp.ClientSession | None = None) ->
 
 
 def high_estimate(chat: list[dict]) -> int:
-    """At most what one call can use (trial_model's rule, with a build's longer reply)."""
-    return trial_model.high_estimate(chat, MAX_REPLY_TOKENS)
+    """At most what one call can use (trial_model's rule, with a build's longer reply and the TOOLS sent)."""
+    return trial_model.high_estimate(chat, MAX_REPLY_TOKENS, TOOLS)

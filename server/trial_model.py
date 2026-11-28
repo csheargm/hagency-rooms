@@ -7,6 +7,7 @@ is scrubbed the same way before it is posted. An empty answer is a failure, neve
 """
 import asyncio
 import email.utils
+import json
 import math
 import time
 
@@ -63,14 +64,21 @@ SMALL_TOKENS = 3000                   # about what a short question and its answ
 TEMPLATE_TOKENS = 16                  # each message's chat-template wrapping, generously
 
 
-def high_estimate(chat: list[dict], max_reply: int) -> int:
-    """At most what a call can use: 1 token per 2 characters (real text averages about 4), the template,
-    and the longest reply allowed (num_predict caps it)."""
-    return chars(chat) // 2 + TEMPLATE_TOKENS * (len(chat) + 1) + max_reply
+def high_estimate(chat: list[dict], max_reply: int, tools: list[dict] | None = None) -> int:
+    """At most what a call can use: 1 token per 2 characters (real text averages about 4) of everything sent,
+    the tools' schemas and earlier tool calls' arguments included (nightly review), the template, and the
+    longest reply allowed (the caller sends `max_reply` as num_predict, which caps it)."""
+    sent = chars(chat) + (len(json.dumps(tools, ensure_ascii=False)) if tools else 0)
+    return sent // 2 + TEMPLATE_TOKENS * (len(chat) + 1) + max_reply
 
 
 def chars(chat: list[dict]) -> int:
-    return sum(len(str(m.get("content", ""))) for m in chat)
+    """What a chat sends: each message's text and the tool calls it carries (their arguments can be whole files)."""
+    return sum(len(str(m.get("content", ""))) + calls_chars(m.get("tool_calls")) for m in chat)
+
+
+def calls_chars(calls: object) -> int:
+    return len(json.dumps(calls, ensure_ascii=False, default=str)) if calls else 0
 
 
 def estimate(chat: list[dict], data: dict) -> int:

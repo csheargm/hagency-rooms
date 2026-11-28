@@ -6,7 +6,7 @@ the account they proved is theirs), whose GitHub account is at least TRIAL_MIN_A
 Matrix id: the person's tier sets how many a UTC day and how many ever (trial_tiers.BUILDS_DAY /
 BUILDS_TOTAL, free: 3 and 10), and TRIAL_BUILDS_PER_DAY for the whole server (20), which the
 operator's demo allowlist bypasses.
-A build is counted when it is queued, and never given back: a failed build still cost something.
+A build is counted when it is queued; only one the server failed (trial_build.REFUNDED) is given back.
 The caps come from the worker's heartbeat (trial_build_config.caps), so they live in trial.env only.
 
 The account's age: GitHub's public GET /user/<id> (no token), read once a day per account.
@@ -36,6 +36,7 @@ TOO_NEW = "Builds need a GitHub account at least {days} days old; yours is {age}
 PER_DAY = "You've used today's {n} server agent builds. They come back at 00:00 UTC."
 TOTAL = "You've used all {n} of your server agent builds. To keep building, use your own agent (type \"bring my own\")."
 SERVER = "This server has used all of today's server agent builds. Please try again tomorrow (after 00:00 UTC)."
+REFUND_KEEP_DAYS = 30                 # refunded job ids are kept this long: a retried refund is a no-op
 _ages: dict[int, tuple[float, float | None]] = {}     # github id → (read at, created at)
 
 
@@ -77,7 +78,8 @@ class Usage:
 
     def _today(self) -> dict:
         if self.data.get("day") != day(self.clock()):
-            self.data = {"day": day(self.clock()), "server": 0, "today": {}, "total": self.data.get("total") or {}}
+            self.data = {"day": day(self.clock()), "server": 0, "today": {}, "total": self.data.get("total") or {},
+                         "refunds": self.data.get("refunds") or {}}
         return self.data
 
     def counts(self, github_id: int) -> tuple[int, int, int]:
@@ -85,11 +87,18 @@ class Usage:
             d, key = self._today(), str(github_id)
             return int(d["today"].get(key, 0)), int(d["total"].get(key, 0)), int(d.get("server", 0))
 
-    def give_back(self, github_id: int, charged_on: str) -> None:
+    def give_back(self, github_id: int, charged_on: str, job_id: str) -> None:
         """A build the server failed (trial_build.REFUNDED) doesn't count: always against the total, and against
-        the day only if it was charged today (a refund never lowers a later day's count)."""
+        the day only if it was charged today (a refund never lowers a later day's count). Once per job, in the
+        same write as the counts: a refund retried after a crash (pm_build.refund) gives nothing back twice."""
         with self.lock:
             d, key = self._today(), str(github_id)
+            refunds = d.setdefault("refunds", {})
+            if job_id in refunds:
+                return
+            cutoff = day(self.clock() - REFUND_KEEP_DAYS * 86400)
+            d["refunds"] = refunds = {j: on for j, on in refunds.items() if str(on) >= cutoff}
+            refunds[job_id] = charged_on
             for where in (d["total"], *((d["today"],) if charged_on == d["day"] else ())):
                 if int(where.get(key, 0)) > 0:
                     where[key] = int(where[key]) - 1
