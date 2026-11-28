@@ -4,6 +4,8 @@ Run: .venv/bin/python -m unittest tests.test_trial_harness_collect"""
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,6 +102,33 @@ class Collect(unittest.TestCase):
         self.say("<guard>\tguard\tpassed", f"{ADD}\tsetup\tskipped", f"{ADD}\tteardown\tpassed")
         self.assertEqual((self.got.bad, self.got.outcomes()), (0, {ADD: "skipped"}))   # pytest skips the call
 
+    def test_a_collected_id_twice_is_bad(self):
+        """GPT round 4: collected ids were a set, so a duplicate collapsed into one unnoticed."""
+        self.say("<guard>\tguard\tpassed", f"{ADD}\tcollected\tpassed", f"{ADD}\tcollected\tpassed")
+        self.assertEqual((self.got.bad, self.got.collected), (1, {ADD}))
+
+    def test_only_the_pairs_the_plugin_writes_count(self):
+        """GPT round 4: `collect/passed` (the plugin writes only collect/error) made an otherwise valid test pass."""
+        forged = [f"{ADD}\tcollect\tpassed", "<guard>\tguard\terror", f"{ADD}\tguard\tpassed",
+                  f"{ADD}\tsession\tpassed", "<guard>\tcall\tpassed", f"{ADD}\tcall\terror",
+                  f"{ADD}\tcollected\tfailed", "<session>\tsession\tskipped"]
+        self.say("<guard>\tguard\tpassed", *forged)
+        self.assertEqual((self.got.bad, self.got.results, self.got.finished), (len(forged), {}, False))
+        self.run_one()
+        self.assertEqual(self.got.outcomes(), {ADD: "passed"})
+
+    def test_the_reader_keeps_going_after_a_bad_record_on_the_pipe(self):
+        """GPT round 4: the non-ASCII case called take() directly; this goes through the pipe and read()."""
+        r, w = os.pipe()
+        lines = [b"t\xc3\xb6k\tx\tcall\tpassed", b"tok\t\xff\tcall\tpassed", b"tok\t<guard>\tguard\tpassed",
+                 f"tok\t{ADD}\tcollected\tpassed".encode(), f"tok\t{ADD}\tcollected\tpassed".encode()]
+        lines += [f"tok\t{ADD}\t{p}\tpassed".encode() for p in ("setup", "call", "teardown")]
+        os.write(w, b"\n".join(lines + [b"tok\t<session>\tsession\tpassed", b""]))
+        os.close(w)
+        got = harness()["Collector"](r, "tok", 10)
+        got.read()
+        self.assertEqual((got.bad, got.outcomes(), got.session), (3, {ADD: "passed"}, "passed"))
+
     def test_the_control_ids_match_the_plugins(self):
         for name in ("GUARD", "SESSION"):
             self.assertIn(f'"<{name.lower()}>"', tv.PLUGIN_SRC)
@@ -164,9 +193,69 @@ class Trusted(unittest.TestCase):
         with self.assertRaises(OSError):
             self.h["snapshot"](str(self.root))
 
+    def test_thaw_puts_search_back_on_the_folder_first_and_never_raises(self):
+        """GPT round 4: with search taken off tests/, thaw() raised on the first descendant, losing the verdict."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores the mode bits")
+        saved = self.h["freeze"](str(self.root))
+        os.chmod(self.root, 0o444)
+        self.assertEqual(self.h["thaw"](saved), 0)
+        self.assertTrue(all(self.writable(p) for p in [self.root, *self.root.rglob("*")]))
+
+    def test_thaw_skips_a_link_swapped_in_and_counts_it(self):
+        """GPT round 4: a link left where a file or folder was would have been followed by chmod."""
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, True)
+        (outside / "expected.txt").write_text("x")
+        os.chmod(outside / "expected.txt", 0o400)
+        saved = self.h["freeze"](str(self.root))
+        os.chmod(self.root, 0o755)
+        os.chmod(self.root / "data", 0o755)
+        (self.root / "data" / "expected.txt").unlink()
+        (self.root / "data" / "expected.txt").symlink_to(outside / "expected.txt")
+        os.rename(self.root / "data", self.root / "old")
+        (self.root / "data").symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.h["thaw"](saved), 2)                     # data/ and data/expected.txt
+        self.assertEqual(stat.S_IMODE((outside / "expected.txt").stat().st_mode), 0o400)
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o700)
+        self.assertTrue(self.writable(self.root) and self.writable(self.root / "test_calc.py"))
+
     def test_a_template_without_tests_is_left_alone(self):
         self.assertEqual(self.h["freeze"](str(self.root.parent / "absent")), [])
         self.assertEqual(self.h["snapshot"](str(self.root.parent / "absent")), {})
+
+
+# A stand-in for pytest under the real harness: it writes the given records with the real token, then exits 0.
+FAKE_CHILD = ("import os, sys\ntok_fd, res_fd = (int(x) for x in os.environ['HAGENCY_VERDICT_FDS'].split(','))\n"
+              "tok = os.read(tok_fd, 256)\nfor rec in sys.argv[1].split('|'):\n"
+              "    os.write(res_fd, tok + b'\\t' + rec.encode('latin-1').replace(b'~', b'\\t') + b'\\n')\n")
+GOOD = ["<guard>~guard~passed", f"{ADD}~collected~passed", f"{ADD}~setup~passed", f"{ADD}~call~passed",
+        f"{ADD}~teardown~passed", "<session>~session~passed"]
+
+
+class ThroughTheHarness(unittest.TestCase):
+    """GPT round 4: malformed records through the real pipe and the signed verdict, not take() alone."""
+    def verdict(self, records: list) -> tuple:
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        (folder / "child.py").write_text(FAKE_CHILD)
+        run = tv.Run({ADD})
+        (folder / run.key_file).write_bytes(run.key)
+        cmd = f"{sys.executable} child.py '{'|'.join(records)}'"          # the harness appends `-p <plugin>`
+        out = subprocess.run(["bash", "-c", run.command(cmd, 30)], cwd=folder, capture_output=True, text=True,
+                             timeout=60)
+        v = tv.parse(out.stdout, run)
+        return v, tv.judge(v, run.expected, need_guard=sys.platform.startswith("linux"))
+
+    def test_a_clean_run_passes_and_each_forgery_fails_it(self):
+        self.assertIsNone(self.verdict(GOOD)[1])
+        for extra in (f"{ADD}~collected~passed", f"{ADD}~collect~passed"):
+            v, why = self.verdict(GOOD[:2] + [extra] + GOOD[2:])
+            self.assertEqual((v["bad"], v["results"], why), (1, {ADD: "passed"}, "tests_failed"), extra)
+
+    def test_the_reader_keeps_going_after_a_line_that_isnt_utf8(self):
+        v, why = self.verdict(["\xff~call~passed"] + GOOD)
+        self.assertEqual((v["bad"], v["results"], v["session"], why), (1, {ADD: "passed"}, "passed", "tests_failed"))
 
 
 if __name__ == "__main__":

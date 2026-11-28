@@ -35,13 +35,18 @@ PLUGIN = "hagency_verdict_plugin"
 RANK = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
 TEST_PHASES = ("setup", "call", "teardown")    # each once, in this order (pytest skips the call if setup fails)
 COLLECTED = "collected"          # trial_harness_plugin.COLLECTED
-PHASES = frozenset(TEST_PHASES) | {"collect", "guard", "session", COLLECTED}
 GUARD_ID, SESSION_ID = "<guard>", "<session>"    # trial_harness_plugin.GUARD / SESSION (it can't import us)
+CONTROL = {GUARD_ID: "guard", SESSION_ID: "session"}   # a control id comes only with its phase, and vice versa
+# The phase/outcome pairs trial_harness_plugin.py writes (pytest's report.outcome; a broken setup/teardown is "error").
+ALLOWED = {"guard": {"passed", "failed"}, "session": {"passed", "failed"}, COLLECTED: {"passed"},
+           "collect": {"error"}, "setup": {"passed", "skipped", "error"}, "call": {"passed", "failed", "skipped"},
+           "teardown": {"passed", "skipped", "error"}}
 PR_SET_DUMPABLE = 4
 LINGER_S = 5                     # after the child ends, how long its pipe may stay open
 MAX_LINE = 4096
 WRITE_BITS = 0o222               # cleared on the trusted folder for the run, then put back
 HASH_CHUNK = 1 << 16
+NOFOLLOW = {"follow_symlinks": False} if os.chmod in os.supports_follow_symlinks else {}   # lchmod: macOS, not Linux
 
 
 def take_key(path: str) -> bytes:
@@ -60,12 +65,11 @@ def undumpable() -> bool:
 
 
 class Collector:
-    """Reads the child's result pipe ("token, nodeid, phase, outcome" lines from trial_harness_plugin.py): lines with
-    the token, a known phase and a known outcome count, anything else is `bad`. A test counts as passed only once its
-    setup, call and teardown all passed, each once and in that order (GPT review round 3). Control lines must come in
-    order (GPT review round 2): the guard first and once, the collected ids before any test ran, one session end and
-    nothing after it; anything else is `bad`. The token is compared as bytes and a line that isn't UTF-8 is `bad`
-    (round 3: a str compare raised on a non-ASCII token and killed the reader)."""
+    """Reads the child's result pipe ("token, nodeid, phase, outcome" lines from trial_harness_plugin.py). Only lines
+    with the token (compared as bytes), in UTF-8 and with a phase/outcome pair the plugin writes count; anything else
+    is `bad` (GPT review rounds 3, 4). A test passes only once setup, call and teardown passed, each once, in order.
+    Control lines (round 2): the guard first and once, each collected id once and before any test ran, one session
+    end and nothing after it."""
     def __init__(self, fd: int, token: str, max_results: int) -> None:
         self.fd, self.token, self.max = fd, token.encode(), max_results
         self.results, self.phases, self.bad, self.overflow = {}, {}, 0, False
@@ -82,8 +86,8 @@ class Collector:
         elif (nodeid, phase) == (SESSION_ID, "session"):
             self.session = outcome
         elif phase == COLLECTED:
-            if self.results or outcome != "passed":
-                self.bad += 1                            # collection reported after a test ran: out of order
+            if self.results or nodeid in self.collected:
+                self.bad += 1                            # after a test ran (out of order), or a duplicate
             elif nodeid not in self.collected and len(self.collected) >= self.max:
                 self.overflow = True
             else:
@@ -101,7 +105,9 @@ class Collector:
             parts = [part.decode("utf-8") for part in raw[1:]]
         except UnicodeDecodeError:                       # the plugin writes UTF-8: anything else is forged
             return None
-        return parts if parts[0] and parts[1] in PHASES and parts[2] in RANK else None
+        node, phase, outcome = parts
+        paired = CONTROL.get(node) == phase if node in CONTROL or phase in CONTROL.values() else True
+        return parts if node and paired and outcome in ALLOWED.get(phase, ()) else None
 
     def in_order(self, node: str, phase: str) -> bool:
         """Records a test phase; False for a duplicate or one out of order (collect errors aren't ordered)."""
@@ -215,12 +221,21 @@ def freeze(root: str) -> list:
     return saved
 
 
-def thaw(saved: list) -> None:
-    for path, mode in reversed(saved):
+def thaw(saved: list) -> int:
+    """Puts back freeze()'s modes, best effort, `tests/` first then top-down; returns how many failed (GPT round 4:
+    with search taken off tests/, a raise here lost the signed verdict). A path that now resolves elsewhere (a link
+    swapped in, here or above) is skipped, not followed; changed() already reported that as tampered."""
+    failed, root = 0, saved[0][0] if saved else ""
+    real = os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(root))), os.path.basename(root))
+    for path, mode in saved:     # `real`: where tests/ should be, so tests/ itself swapped for a link is caught too
+        if os.path.realpath(path) != os.path.normpath(os.path.join(real, os.path.relpath(path, root))):
+            failed += 1
+            continue
         try:
-            os.chmod(path, mode)
-        except FileNotFoundError:    # removed by the run: the snapshot comparison already reports that
-            pass
+            os.chmod(path, mode, **NOFOLLOW)
+        except OSError:          # removed or out of reach after the run: counted in the verdict, never raised
+            failed += 1
+    return failed
 
 
 def kill_group(proc) -> None:
@@ -267,12 +282,12 @@ def main(argv: list) -> None:
         code, timed_out, lingering, got = run_child(args, plugin_dir, secrets.token_hex(16))
         tampered = changed(args["trusted"], before)
     finally:
-        thaw(saved)
+        unthawed = thaw(saved)
     verdict = {"nonce": args["nonce"], "exit": code, "timeout": timed_out, "lingering": lingering,
                "finished": got.finished, "session": got.session, "tampered": tampered,
                "guarded": guarded and got.inner_guarded is True,   # both processes
                "results": got.outcomes(), "collected": sorted(got.collected), "bad": got.bad,
-               "overflow": got.overflow}
+               "overflow": got.overflow, "unthawed": unthawed}
     body = base64.b64encode(json.dumps(verdict).encode()).decode()
     if len(body) > args["max_bytes"]:
         verdict.update(results={}, collected=[], overflow=True)

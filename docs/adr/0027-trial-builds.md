@@ -86,7 +86,7 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
     the child can rewrite them before a later test reads them. The harness narrows this: it clears the write bits
     on `tests/` for the run (a plain write fails) and hashes `tests/` before and after (a change left behind, or
     modes left changed, on `tests/` itself or anything in it, fails the verdict as `tampered`, and so does a
-    `tests/` the harness can no longer read afterwards; GPT review round 3). The remaining window: same-user code can chmod the files
+    `tests/` the harness can no longer read afterwards; GPT review round 3). Putting the modes back afterwards is best effort and can't hide that verdict: `tests/` first, then top-down, a path that now resolves through a link skipped rather than followed (a link swapped in after that check, before the chmod, would still be followed on Linux, which has no `lchmod`), failures counted as `unthawed` (GPT review round 4). The remaining window: same-user code can chmod the files
     back, change a fixture, and restore both before the run ends, and root ignores the modes; only a separate
     test user would close it (point 2 below). Files outside `tests/` are not covered. That is the owner's choice of how to write the template's tests, not something the worker can
     enforce, and it is left there on purpose: (1) special-casing the tests' inputs still passes, so the AI
