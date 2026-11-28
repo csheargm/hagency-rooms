@@ -91,6 +91,7 @@ class Pool:
             e = self.entry(repo)
             try:
                 if e.get("github_id") is None or self.clock() - float(e.get("since") or 0) >= self.lease_s:
+                    await gh.installation(repo)           # free only if the App can reach it (nightly review)
                     free += 1
                     continue
                 token = await gh.token(repo)
