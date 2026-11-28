@@ -15,7 +15,7 @@ review rule as a repo admin (`gh pr merge --admin`).
 import asyncio
 import urllib.parse
 
-from adapters.agents.solo_bypass_write import Unsure, read_actors, write_checked
+from adapters.agents.solo_bypass_write import NOT_FOUND, Unsure, path_status, read_actors, write_checked
 from common import github
 from common.github import GitHubError, run, run_json
 from common.solo_review import ADMIN_BYPASS, NO_BYPASS, TASK_KIND, UNSURE, checks_state, is_admin_bypass
@@ -164,11 +164,12 @@ CLASSIC_EXTRA = {"required_signatures": "signed commits", "required_conversation
 
 async def classic_protection(agent: str, repo: str, branch: str) -> dict:
     """The branch's classic protection ({} when it has none). Unreadable (not admin): ValueError."""
+    path = f"repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"
     try:
-        info = await run_json(["api", f"repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"], agent)
+        info = await run_json(["api", path], agent)
     except GitHubError as e:
-        if "404" in str(e):                   # "Branch not protected": rulesets only (or nothing)
-            return {}
+        if await path_status(agent, path) == NOT_FOUND:   # GitHub's own 404, "Branch not protected": rulesets only;
+            return {}                                     # never words in an error (fails open otherwise; round 3)
         raise ValueError(f"couldn't read {repo}'s branch protection, so a person merges ({str(e)[:120]})") from e
     return info if isinstance(info, dict) else {}
 

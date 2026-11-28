@@ -51,6 +51,7 @@ class FakeGitHub:
         raise AssertionError(args)
 
     async def run(self, args, agent=None, **kw):
+        if "--silent" in args and args[1].endswith("/protection"): return f"HTTP/2.0 {404 if self.protection is None else 200}\n"
         if "--silent" in args and int(args[1].rsplit("/", 1)[1]) in self.missing:   # read_status: GitHub's own 404
             raise solo_github.GitHubError("gh: Not Found (HTTP 404)", "HTTP/2.0 404 Not Found\n")   # (else: "")
         self.ran.append(args)

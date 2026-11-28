@@ -87,10 +87,15 @@ async def _admin_of(agent: str, repo: str) -> bool:
 
 
 async def read_status(agent: str, repo: str, rid: int) -> int | None:
-    """GitHub's own HTTP status for reading the ruleset (`gh api --include --silent`: the status line, no body);
+    """GitHub's own HTTP status for reading the ruleset."""
+    return await path_status(agent, f"repos/{repo}/rulesets/{rid}")
+
+
+async def path_status(agent: str, path: str) -> int | None:
+    """GitHub's own HTTP status for reading `path` (`gh api --include --silent`: the status line, no body);
     None when no response came (GPT review round 3: words like "404" in an error message never decide it)."""
     try:
-        return status_of(await run(["api", f"repos/{repo}/rulesets/{rid}", "--include", "--silent"], agent))
+        return status_of(await run(["api", path, "--include", "--silent"], agent))
     except GitHubError as e:
         return http_status(e)
 
