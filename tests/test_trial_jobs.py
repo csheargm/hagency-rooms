@@ -53,6 +53,7 @@ class Queue(unittest.TestCase):
         _, job_id, _ = self.add(1)
         self.jobs.claim()
         self.jobs.finish(job_id, tj.DONE, {})
+        self.jobs.told(job_id, tj.DONE)
         self.now[0] += tj.KEEP_S + 1
         self.jobs.prune()
         self.assertEqual(self.jobs.all(), {})
@@ -73,6 +74,44 @@ class Queue(unittest.TestCase):
         self.jobs.folder.mkdir(parents=True, exist_ok=True)
         self.jobs.path.write_text("{nope")
         self.assertEqual(self.jobs.all(), {})
+
+
+class JobIds(unittest.TestCase):
+    """GPT review round 3: a 32-bit id, unchecked, could overwrite a retained job (or meet an old refund marker)."""
+    def setUp(self):
+        self.now = [1000.0]
+        self.folder = Path(tempfile.mkdtemp())
+
+    def jobs(self, ids=None) -> tj.Jobs:
+        jobs = tj.Jobs(self.folder, clock=lambda: self.now[0], **({"new_id": iter(ids).__next__} if ids else {}))
+        jobs.beat({})
+        return jobs
+
+    def test_ids_are_full_width_uuids(self):
+        _, job_id, _ = self.jobs().enqueue("@a:s", 1, "!a", 5)
+        self.assertRegex(job_id, r"^[0-9a-f]{32}$")
+
+    def test_a_colliding_id_never_overwrites_a_retained_job(self):
+        jobs = self.jobs(["1" * 32, "1" * 32, "2" * 32])
+        _, first, _ = jobs.enqueue("@a:s", 1, "!a", 5)
+        jobs.claim()
+        jobs.finish(first, tj.FAILED, {"why": "sandbox"})              # finished, kept for its refund
+        charged = []
+        _, second, _ = jobs.enqueue("@b:s", 2, "!b", 5, charge=lambda j: charged.append(j) or "2026-11-28")
+        self.assertEqual(second, "2" * 32)
+        self.assertEqual(charged, [second])                            # the charge is filed under the new id
+        everything = jobs.all()
+        self.assertEqual(everything[first]["visitor"], "@a:s")
+        self.assertEqual(everything[first]["state"], tj.FAILED)
+
+    def test_a_short_id_already_on_disk_still_runs(self):
+        jobs = self.jobs()
+        jobs._write(jobs.path, {"1a2b3c4d": {"visitor": "@a:s", "github_id": 1, "dm": "!a", "state": tj.QUEUED,
+                                             "created": 1.0, "told": [tj.QUEUED], "charged": "2026-11-28"}})
+        job_id, _ = jobs.claim()
+        self.assertEqual(job_id, "1a2b3c4d")
+        jobs.finish(job_id, tj.FAILED, {"why": "sandbox"})
+        self.assertEqual(jobs.mark_refunded(job_id), "2026-11-28")
 
 
 if __name__ == "__main__":

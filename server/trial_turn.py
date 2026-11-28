@@ -14,9 +14,9 @@ else "busy"), one model call at a time for the whole server (`slot`): a message 
 TRIAL_QUEUE_WAIT_S, then is told the agent is busy (not counted). The plan's monthly budget
 (trial_budget.py) is checked first and a conservative token estimate reserved; a 429 or 402 from
 Ollama pauses every trial, said plainly to the visitor and logged for the operator. Before a PR is read
-and before the answer is posted, the visitor must still be in the room (and the room's repo unchanged).
-Mixed into trial_agent.TrialAgent (client, me, started_ms, visitors, rooms, usage, tiers, budget, slot,
-ask_model, history, answering, waiting, busy, eligible, sponsors, post).
+and before the answer is posted, the visitor must still be in the room (and its binding unchanged:
+trial_binding.py). Mixed into trial_agent.TrialAgent (client, me, started_ms, visitors, rooms, usage, tiers,
+budget, slot, ask_model, history, history_ref, answering, waiting, busy, eligible, sponsors, post).
 """
 import asyncio
 import logging
@@ -28,7 +28,7 @@ from nio import MatrixRoom, RoomMessageText
 
 from common import identity
 from common import lifecycle
-from common import room_state
+from server import trial_binding
 from server import trial_budget
 from server import trial_limits
 from server import trial_model
@@ -38,7 +38,6 @@ from common.bridge_config import SERVER_NAME
 from server.pm_address import without_quote
 
 log = logging.getLogger("trial")
-HISTORY_TURNS = 8                     # this visitor's last turns in this room, kept in memory only
 NOTICE_EVERY_S = 60                   # "still answering" / "busy": at most this often per visitor
 MAX_WAITING = 6                       # answers queued or running at once; more: "busy" at once
 NAME_RE = identity.SERVER_AGENT_NAME_RE        # "Server agent, …" (or its old name) at the start
@@ -91,7 +90,7 @@ def mentions(event: RoomMessageText, me: str) -> bool:
                    for u in (named if isinstance(named, list) else ()))
 
 
-class Turns:
+class Turns(trial_binding.Bound):
     def cap_words(self, visitor: str, cap: str, now: float) -> str:
         """A reached cap: which, when it resets, more usage on their tier (their own caps only), their own agent."""
         said = CAPPED[cap].format(n=self.usage.per_day(visitor))
@@ -176,28 +175,19 @@ class Turns:
             if self.usage.first_notice(visitor, "ineligible"):   # e.g. this server stopped serving other servers' people
                 await self.post(room_id, NOT_FOR_YOU)
             return
+        ref = await self.binding(room_id)     # captured when the question is taken, before the wait (GPT review)
         try:
             await asyncio.wait_for(self.slot.acquire(), max(1.0, trial_budget.setting_or("TRIAL_QUEUE_WAIT_S", QUEUE_WAIT_S)))
         except asyncio.TimeoutError:
             self.say_once(room_id, visitor, BUSY)   # not counted: nothing was asked of the model
             return
         try:
-            reply, read_repo, turn = await self.in_slot(room_id, visitor, text, now)
+            reply, ref, turn = await self.in_slot(room_id, visitor, text, now, ref)
         finally:
             self.slot.release()
-        if reply and await self.may_post(room_id, visitor, read_repo):
+        if reply and await self.may_post(room_id, visitor, ref):   # still the binding it was asked under
             await self.post(room_id, reply)
-            if turn:                                  # remembered only once it was really said there
-                turns = self.history.setdefault((room_id, visitor), [])
-                turns += turn
-                del turns[:-HISTORY_TURNS]
-
-    async def may_post(self, room_id: str, visitor: str, read_repo: str | None) -> bool:
-        """The repo first (an await), then membership, so a leave during the lookup still counts."""
-        if read_repo and await self.repo(room_id) != read_repo:
-            log.warning("not posting a PR answer in %s: its repo changed meanwhile", room_id)
-            return False
-        return self.still_here(room_id, visitor)    # they left meanwhile: nothing goes to that room
+            self.remember((room_id, visitor), ref, turn)   # remembered only once it was really said there
 
     def stop_words(self, stop: str) -> str:
         return f"{STOPPED[stop].format(mins=max(1, math.ceil(self.budget.paused_for() / 60)))} {BRING}"
@@ -208,16 +198,16 @@ class Turns:
     def notice(self, visitor: str, stop: str, words: str) -> tuple[str | None, None, None]:
         return (words if self.usage.first_notice(visitor, stop) else None), None, None
 
-    async def in_slot(self, room_id: str, visitor: str, text: str, now: float) -> tuple:
-        """Holding the one model slot: the budget, the caps, then the model;
-        (what to post, the repo a PR was read from, the turn to remember once posted)."""
+    async def in_slot(self, room_id: str, visitor: str, text: str, now: float, ref: tuple | None) -> tuple:
+        """Holding the one model slot, for a question taken under binding `ref`: the budget, the caps, then the model;
+        (what to post, the binding it was asked under, the turn to remember once posted)."""
         if stop := await self.budget.stopped():
             return self.notice(visitor, stop, self.stop_words(stop))
         if cap := self.usage.take(visitor):
             return self.notice(visitor, cap, self.cap_words(visitor, cap, now))
         await self.typing(room_id, True)
         try:
-            return await self.think(room_id, visitor, text)
+            return await self.think(room_id, visitor, text, ref)
         except trial_model.TrialLimited as e:
             self.budget.pause(e.retry_after or trial_budget.setting("TRIAL_PAUSE_S"), f"Ollama answered {e.status}")
             return self.stop_words(trial_budget.PAUSED), None, None
@@ -226,20 +216,21 @@ class Turns:
         finally:
             await self.typing(room_id, False)
 
-    async def think(self, room_id: str, visitor: str, text: str) -> tuple:
-        """The model's answer to `text`, with this visitor's recent turns here and a PR's diff if asked."""
-        repo = await self.repo(room_id)
+    async def think(self, room_id: str, visitor: str, text: str, ref: tuple | None) -> tuple:
+        """The model's answer to `text`, with this visitor's recent turns here and a PR's diff if asked. `ref` is
+        checked again after the slot wait, before GitHub or the model (GPT review: a rebind while queued)."""
+        if not await self.still_asked(room_id, visitor, ref):   # left, rebound or no longer eligible while queued
+            self.usage.give_back(visitor)          # never sent: not counted
+            return None, None, None
+        repo, earlier = (ref or (None, None))[0], self.turns_under((room_id, visitor), ref)
         n = trial_reads.pr_number(text, repo)
         # GPT review: never read GitHub (the App's quota, while holding the slot) for a question that can't fit anyway
-        bare = trial_model.messages(self.history.get((room_id, visitor), []), text, None)
-        diff = await trial_reads.pr_diff(repo, n) if n and repo and self.still_here(room_id, visitor) and self.fits(visitor, bare) else None
-        if diff and not await self.may_post(room_id, visitor, repo):   # left, or rebound, while GitHub answered
+        bare = trial_model.messages(earlier, text, None)
+        diff = await trial_reads.pr_diff(repo, n) if n and repo and self.fits(visitor, bare) else None
+        if diff and not await self.still_asked(room_id, visitor, ref):   # left, or rebound, while GitHub answered
             self.usage.give_back(visitor)
             return None, None, None
-        if not (self.eligible(visitor) and self.still_here(room_id, visitor)):   # GPT review: left, or no longer
-            self.usage.give_back(visitor)          # eligible, while it waited for the slot: never sent
-            return None, None, None
-        chat = trial_model.messages(self.history.get((room_id, visitor), []), text, diff)
+        chat = trial_model.messages(earlier, text, diff)
         model = trial_models.chosen((self.visitors.get(visitor) or {}).get("model"))
         weight = trial_models.weight(model)       # a bigger model's tokens count more against the month
         reserved = trial_model.high_estimate(chat, trial_limits.number("TRIAL_MAX_TOKENS")) * weight
@@ -249,21 +240,26 @@ class Turns:
         reply = await (self.ask_model or trial_model.ask)(chat, count=lambda used: self.settle(visitor, reserved, used * weight),
                                                           model=model)
         turn = [{"role": "user", "content": text}, {"role": "assistant", "content": reply}]
-        return f"{reply}\n\n— Server agent · {model}", (repo if diff else None), turn   # every reply names its model
+        return f"{reply}\n\n— Server agent · {model}", ref, turn   # every reply names its model
+
+    async def still_asked(self, room_id: str, visitor: str, ref: tuple | None) -> bool:
+        """Still eligible, still here, and the room still under the binding the question was taken under."""
+        return self.eligible(visitor) and await self.may_post(room_id, visitor, ref)
 
     def reserve(self, visitor: str, n: float) -> str | None:
         """Reserve `n` of the visitor's day and of the month; None when both fit, else what to say ("": refused,
         and the used-up allowance was said already today). A request too big for what's left says so each time:
         a request too big for what's left says so each time (independent review), a used-up allowance once a day."""
         remote, now = identity.split(visitor)[1] != SERVER_NAME, time.time()
-        self.reserved_at = (trial_limits.day(now), trial_budget.month(now))   # one call at a time: one reservation
+        self.reserved_at = (trial_limits.day(now), None)   # one call at a time: one reservation
         if not self.usage.reserve_tokens(visitor, n, remote):
             if self.fits(visitor):
                 return TOO_BIG                    # a shorter one still fits: say so, every time
             return self.cap_words(visitor, trial_limits.TOKENS, time.time()) if self.usage.first_notice(visitor, trial_limits.TOKENS) else ""
-        if not self.budget.reserve(n):            # this answer could pass the month's token cap: not asked
+        if not (in_month := self.budget.reserve(n)):   # could pass the month's token cap: not asked
             self.usage.settle_tokens(visitor, n, 0, self.reserved_at[0])
             return TOO_BIG
+        self.reserved_at = (self.reserved_at[0], in_month)   # the month the budget counted it in (GPT review)
         return None
 
     def settle(self, visitor: str, reserved: float, used: float) -> None:
@@ -281,12 +277,6 @@ class Turns:
         weight = trial_models.weight(trial_models.chosen((self.visitors.get(visitor) or {}).get("model")))
         chat = chat or trial_model.messages([], "?")
         return trial_model.high_estimate(chat, trial_limits.number("TRIAL_MAX_TOKENS")) * weight
-
-    async def repo(self, room_id: str) -> str | None:
-        try:
-            return await room_state.repo_of(self.client, room_id)
-        except (RuntimeError, OSError, asyncio.TimeoutError, KeyError, TypeError):   # unreadable: talk without the repo
-            return None
 
     async def typing(self, room_id: str, on: bool) -> None:
         try:

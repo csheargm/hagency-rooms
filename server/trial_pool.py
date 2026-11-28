@@ -18,6 +18,7 @@ from common.saved_dict import SavedDict
 log = logging.getLogger("trial-build")
 
 IDLE_S = 3600                        # a lease with no PR: well past any build's 15 minutes (GPT review)
+EMPTY_RECHECK_S = 900                # a repo with no seeded issue, or a failed read, is passed over this long
 
 
 class NoRepoFree(RuntimeError):
@@ -28,12 +29,15 @@ class Pool:
     def __init__(self, path: Path, repos: list[str], lease_days: int, clock=time.time) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.state, self.repos, self.lease_s, self.clock = SavedDict(path), list(repos), lease_days * 86400, clock
+        self.empty: dict[str, float] = {}   # repo → when it had no seeded issue; in memory: a restart looks again
 
     def entry(self, repo: str) -> dict:
         return dict(self.state.get(repo) or {})
 
     def mine(self, github_id: int) -> str | None:
-        for repo in self.repos:
+        """Their leased repo that has work: an empty one is passed over whoever holds it (GPT review), its lease
+        kept so the visitor's open PR there is never recycled."""
+        for repo in filter(self.has_work, self.repos):
             e = self.entry(repo)
             if e.get("github_id") == github_id and self.clock() - float(e.get("since") or 0) < self.lease_s:
                 return repo
@@ -56,7 +60,7 @@ class Pool:
         and logged for the operator, never a failure for everyone (independent review)."""
         if mine := self.mine(github_id):
             return mine
-        for repo in self.repos:
+        for repo in filter(self.has_work, self.repos):
             try:
                 e = await self.free_entry(gh, repo)
                 if e is None:
@@ -87,10 +91,11 @@ class Pool:
         """(repos free now, GitHub ids holding a lease): @pm counts a build only when one is free or theirs.
         A repo GitHub refuses counts as not free."""
         free, holders = 0, []
-        for repo in self.repos:
+        for repo in filter(self.has_work, self.repos):   # an empty repo is no use to anyone: not free
             e = self.entry(repo)
             try:
                 if e.get("github_id") is None or self.clock() - float(e.get("since") or 0) >= self.lease_s:
+                    await gh.installation(repo)           # free only if the App can reach it (nightly review)
                     free += 1
                     continue
                 token = await gh.token(repo)
@@ -119,6 +124,20 @@ class Pool:
         e = self.entry(repo)
         if e.get("github_id") is not None:
             self.state[repo] = {**e, "since": 0.0}
+
+    def has_work(self, repo: str) -> bool:
+        """Not set aside (no seeded issue, or a failed read) in the last EMPTY_RECHECK_S."""
+        return repo not in self.empty or self.clock() - self.empty[repo] >= EMPTY_RECHECK_S
+
+    def emptied(self, repo: str) -> None:
+        """`repo` has no seeded issue, or GitHub refused a read of it during a build: passed over by leases and the
+        heartbeat for a while, so one such repo never starves the rest of the pool (GPT review: the next request
+        leased it again; round 4: a read that kept failing did too, while a healthy repo sat idle). Released only
+        when its lease opened no PR: one that did keeps it, since recycling would close a PR the visitor may still
+        have open (GPT review rounds 1, 3); ended() frees it once those PRs are closed."""
+        self.empty[repo] = self.clock()
+        if not self.entry(repo).get("prs"):
+            self.release(repo)
 
     def opened(self, repo: str, number: int) -> None:
         e = self.entry(repo)

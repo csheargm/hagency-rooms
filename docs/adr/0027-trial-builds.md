@@ -47,12 +47,55 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   - BUILD sandbox: our pinned template (`TRIAL_E2B_TEMPLATE`), 2 vCPU, 1 GiB, E2B timeout 15 min, `envs={}`. Egress
     `deny_out` all traffic, `allow_out` only `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org` (E2B: allow
     wins over deny; with a domain allowed, its default DNS server 8.8.8.8 is reachable too). Before anything is
-    uploaded: a blocked host (`example.com`) is probed and must not answer, and `env` must hold only plain settings
+    uploaded: a blocked host (`example.com`) is probed and must be positively refused (curl: resolve failed,
+    connect refused or unreachable, TLS cut, empty reply, reset); a timeout, curl's or ours, is inconclusive and
+    refuses the build (nightly review: fail closed; if E2B's firewall silently drops rather than refuses, every
+    build is refused until the probe gets a positive signal, which the live check below must confirm), and `env` must hold only plain settings
     (no credential-like names); otherwise the build is refused ("stopped for safety").
   - TEST sandbox: fresh, `allow_internet_access=False`, the pristine tree plus the validated patch, the template's
     fixed test command (never one taken from the repo: `python -P -m pytest -c /dev/null --rootdir=. … tests`, no plugin
     auto-loading, so no repo config, conftest outside the template's or plugin is read; every pytest config file is
-    refused in a patch anyway). The verdict: exit 0 AND its JUnit report shows at least one passed test and none failed.
+    refused in a patch anyway). **The verdict** (`server/trial_verdict.py`, nightly review): never an exit code or
+    a report file the patched code could write. The tests that must pass are read on our side by parsing the
+    pristine template's test files (a patch can't touch them). In the sandbox our harness
+    (`server/trial_harness.py`, `python3 -I -S`, stdlib only) is the parent of the test command: it takes a one-run
+    HMAC key from an uploaded file and deletes it before the tests start, makes itself non-dumpable (prctl), gives
+    the test process its stdout/stderr only to /dev/null, collects each test's outcome from our pytest plugin
+    (`trial_harness_plugin.py`) over a pipe with a per-run token, and prints one HMAC-signed line with the run's
+    nonce. Pass only if: exactly one correctly signed line, every expected test reported passed by its exact id in
+    its setup, call and teardown (each once, in that order), exactly one session end reported passed and nothing after it, the guard line
+    first, the expected ids equal to the ids pytest collected (the plugin reports them before any test runs, so a
+    manifest that leaves out a case fails; GPT review round 2), `tests/` unchanged by the run, nothing failed,
+    skipped, malformed, out of order or left holding the pipe, exit 0. Anything missing, unparseable or contradictory fails. Expected ids are the parsed
+    test functions, or, when the template has `tests/hagency-tests.txt` (its `pytest --collect-only -q` ids; a
+    patch can't touch `tests/`), exactly those: a parametrized case is never stood in for by another, so a
+    template with parametrized tests or fixture params needs that file or always fails (GPT review).
+    **What remains forgeable**, said to the visitor ("the tests reported passing; code written to cheat could
+    still fake that, so a person reads the change before merging") and in the PR's self-check: the code under test
+    runs in the same process as the tests, so code written to cheat (finding the token and the pipe in its own
+    process, special-casing the tests' inputs, rewriting a later test file or fixture on disk and restoring it, below) can
+    still make tests report passing; such a cheat has to be in the diff, under `src/`, which the AI self-check and
+    the person who merges read. If the sandbox user can `sudo`, it could also read the harness's memory and key.
+    **The process boundary (GPT review), and why it stops there.** The plugin makes the pytest process
+    non-dumpable as well, and the verdict requires both processes guarded, so a template whose tests run the code
+    under test as a subprocess (`subprocess.run([sys.executable, "-c", ...])`) and never import it keeps the token
+    and the pipe out of that code's reach through `/proc` (`/proc/<pytest>/mem`, `fd` and `environ` are closed to
+    it; the Linux test checks those three paths only). It does **not** isolate files (GPT review round 2): the
+    child runs as the same user and shares the checkout with pytest, and test modules are imported at collection
+    but helpers imported inside a test, data fixtures and anything else read at test time are loaded later, so
+    the child can rewrite them before a later test reads them. The harness narrows this: it clears the write bits
+    on `tests/` for the run (a plain write fails) and hashes `tests/` before and after (a change left behind, or
+    modes left changed, on `tests/` itself or anything in it, fails the verdict as `tampered`, and so does a
+    `tests/` the harness can no longer read afterwards; GPT review round 3). Putting the modes back afterwards is best effort and can't hide that verdict: `tests/` first, then top-down, a path that now resolves through a link skipped rather than followed (a link swapped in after that check, before the chmod, would still be followed on Linux, which has no `lchmod`), failures counted as `unthawed` (GPT review round 4). The remaining window: same-user code can chmod the files
+    back, change a fixture, and restore both before the run ends, and root ignores the modes; only a separate
+    test user would close it (point 2 below). Files outside `tests/` are not covered. That is the owner's choice of how to write the template's tests, not something the worker can
+    enforce, and it is left there on purpose: (1) special-casing the tests' inputs still passes, so the AI
+    self-check and the person who merges remain the gate either way and the visitor's note doesn't change;
+    (2) giving the test files to another user would need root in the TEST sandbox for the upload and a test user
+    without sudo, and E2B's `user` can usually `sudo`, which voids any same-machine boundary (checked at launch,
+    below); (3) moving the assertions out of the sandbox entirely would need a protocol per template. Templates
+    that import `src/` in their tests keep today's in-process residual risk.
+    A template test that is skipped counts as not passed (seed the template without skips).
   - Every sandbox is killed in `finally`; a reaper kills any of ours older than 20 min (metadata `hagency=trial-build`),
     and all of them when the worker starts or is switched off.
 - **The tool loop** (`server/trial_tools.py`) runs in the worker: tools `run`, `read_file`, `write_file`, `list_dir`,
@@ -94,7 +137,7 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   (replacing its in-process semaphore) and by every build model call; a waiting talk answer leaves a marker and builds
   never take the slot while one is fresh. The worker counts its tokens in its own month (`trial_budget.Budget`,
   `build-budget.json`), pausing at `TRIAL_MAX_SHARE` (0.7) of the plan or `TRIAL_MONTHLY_TOKENS`; a 429/402 pauses it.
-- **Caps** (counted by @pm when a job is queued, never given back): per GitHub account, the person's tier's `builds_day` and `builds_total` (`server/trial_tiers.py`; free: 3 and 10, so a
+- **Caps** (counted by @pm when a job is queued; given back only for the server's failures, below): per GitHub account, the person's tier's `builds_day` and `builds_total` (`server/trial_tiers.py`; free: 3 and 10, so a
   paid tier can raise them later); 20 a day
   for the server, bypassed by the operator's `TRIAL_BUILD_DEMO_USERS`; the queue holds 5; one job at a time per visitor;
   2 sandbox-hours a day (`TRIAL_SANDBOX_S_PER_DAY`), after which builds wait for 00:00 UTC.
@@ -104,12 +147,53 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
 
 ## Consequences
 - Nothing generated runs on our VM; the worker does only HTTPS and holds at most a 50 MB tarball in memory (100 MB
-  unpacked); sandbox output is capped inside the sandbox, and changed files are read only once their sizes fit.
-- One worker at a time (a lock held for its life), so an overlapping restart can't fail a live build.
+  unpacked); the tarball is gunzipped as a stream, refused once past MAX_STREAM decompressed bytes or MAX_MEMBERS
+  members (counted while reading, never all parsed first); sandbox output is capped inside the sandbox, and changed
+  files are read only once their sizes fit.
+- One worker at a time (a lock held for its life), so an overlapping restart can't fail a live build. A worker that
+  finds the lock held exits 1, so `restart: on-failure` retries it (Docker's backoff) until the old one is gone;
+  "not configured" alone exits 0 and stays stopped.
+- A demo repo counts as free for @pm only if the Trial App's installation reaches it; a build that finds no seeded
+  issue tries the next free repo in the same request, and gives that lease back at once unless the lease opened a PR:
+  a lease that did is kept, so a later recycle never closes a trial PR the visitor still has open or deletes its
+  branch (GPT review); it ends as usual once those PRs are closed or the lease runs out. An empty repo is passed
+  over by leases (the visitor's own included) and by the heartbeat's free count for `EMPTY_RECHECK_S` (15 min; kept in the worker's memory, so a
+  restart looks again), and when no repo has work the build fails as `no_issue`, which is given back (GPT review:
+  one empty repo starved the pool and charged the visitor). Residual: a free count read from GitHub before a repo
+  is found empty can still admit one build, which then fails and is given back. A GitHub read failure during a
+  build follows the same rule (GPT review round 3: it zeroed a lease that held an open PR, so the next visitor's
+  recycle could close it): a lease with no PR is given back; one with a PR is kept; either way the repo is passed
+  over for `EMPTY_RECHECK_S`, so the next build goes elsewhere meanwhile (GPT review round 4: a released repo
+  whose read kept failing was leased again at once while a healthy one sat idle). The build that met the failure
+  still fails as `github`; it does not retry another repo in the same request.
+- Job ids are full-width random UUIDs (`uuid4().hex`), and a new id is never one the jobs file already holds
+  (checked under its lock), so a new job never overwrites one kept for its history or refund (GPT review round 3:
+  ids were 32 bits, unchecked). Ids already on disk (8 hex characters) keep working. Residual: the refund markers
+  in the usage file are not checked; a new id meeting one is a 122-bit random collision.
 - While the AI budget is stopped or the day's sandbox time is used, the worker claims nothing, says why in its
   heartbeat (`paused`), and fails what waits as "paused"; it also publishes how many demo repos are free. @pm
   refuses before counting when builds are paused or every repo is someone else's. A build the server failed
-  (`trial_build.REFUNDED`: budget, no repo, paused, off, restart, sandbox, GitHub, model, a crash) is given back.
+  (`trial_build.REFUNDED`: budget, no repo, no seeded issue, paused, off, restart, sandbox, GitHub, model, a crash) is given back.
+  The give-back is written first, keyed by job id in the same write as the counts (`trial_gate.Usage.give_back`),
+  then the job is marked: a crash between the two is retried on the next relay round as a no-op, never lost or
+  doubled (nightly review). `Usage` changes a copy and keeps it only once it is on disk, so a failed write retried
+  on the same object still gives back (GPT review). The worker prunes a finished job after 7 days only once @pm has
+  told its end (and so refunded it); an untold one waits `trial_jobs.UNTOLD_KEEP_S` (90 days), so a refund is lost
+  only if @pm stays down that long. A refund's job-id marker is kept `trial_gate.REFUND_KEEP_S` (90 days plus a day of clock margin) from
+  the day of the refund, so it outlives every job that could replay it (GPT review round 2: kept 30 days from the
+  charge, an aged job whose mark failed could be refunded again after an unrelated refund pruned its marker).
+  Residual: markers written before this change carry the charge day, so a job that waited more than a day between
+  charge and finish could, for that one deploy window, lose its marker up to that many days early.
+  The charge at enqueue is written to the usage file (with the job id, as a pending charge) before the jobs file is
+  committed; the two are separate files, so this is not a transaction. Each relay round @pm reads the pending
+  charges, then the jobs: a pending charge whose job is present is dropped (the job carries it); one whose job is
+  missing is given back once (job-id marker). Residual: a pending charge older than `trial_gate.CHARGE_SURE_S`
+  (6 days, under the worker's 7-day prune) whose job is gone cannot be told from a pruned job and is dropped, not
+  given back (logged) - only if @pm stays down that long; and a damaged jobs file (read as empty) gives back every
+  charge still pending, whose jobs are lost with it. Each model call reserves a high estimate that covers the tool schemas and
+  earlier tool calls' arguments, and is settled in the month `Budget.reserve` returns, read once with the write. The estimate is 1 token per 2 characters sent,
+  plus the capped reply (`num_predict`): high for real text, not a strict bound for unusual text (e.g. random
+  bytes tokenise worse), so `TRIAL_MONTHLY_TOKENS` can be passed by a fraction of one call at most.
   One build request per person every 20 s; a failed GitHub age lookup is cached 10 minutes (independent review).
 - Builds are counted per GitHub account but the allowance comes from the Matrix user's tier: someone who links a
   different (30-day-old) GitHub account gets that account's fresh count. Accepted while only FREE exists; a paid tier
@@ -124,9 +208,16 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   is untouched and the worker holds fewer secrets. Per-IP and per-email-domain caps are not possible from Matrix events
   (no IP), so the per-GitHub-account caps and the 30-day age carry the abuse limit.
 - Prompt injection's worst case: a bad diff in a demo repo, shown as a PR, tested from the pristine copy with the fixed
-  command. Changed source can still make that command pass dishonestly (e.g. exiting 0 at import): the reviewer and the
-  person who merges are the last check, and the PR says it was written by AI in a sandbox.
-- Before launch (R6): an end-to-end run on a real demo repo (claim, PR, review, ready), a live check that the egress probe
-  fails closed on E2B, and measuring the chosen model's tool calling on the seeded issues (`TRIAL_BUILD_MODEL`), so a
+  command under the harness. Exiting 0 at import, a faked report or a printed verdict no longer pass (the verdict
+  above), but changed source written to cheat can still make tests report passing: the reviewer and the person
+  who merges are the last check, and the PR says it was written by AI in a sandbox.
+- Before launch (R6): an end-to-end run on a real demo repo (claim, PR, review, ready); a live check that the egress probe
+  fails closed on E2B; **verifying E2B's provider-side egress policy itself on the deployed template** (GPT review:
+  the curl probe is only a smoke test, since a TLS or DNS failure on an open network looks like a refusal to it,
+  and a firewall that silently drops looks like a timeout and refuses every build): from a BUILD sandbox, an
+  allowed index answers, and other hosts by name and by raw IP (HTTP and HTTPS, plus DNS to a resolver other than
+  E2B's) get nothing back, and the sandbox's network settings show `deny_out`/`allow_out` as sent; whether `sudo -n
+  true` works as `user` in a TEST sandbox (if it does, the process boundary above is void; note it in the setup
+  doc); and measuring the chosen model's tool calling on the seeded issues (`TRIAL_BUILD_MODEL`), so a
   weak model isn't mistaken for a broken flow.
 - What the owner creates is listed in `docs/TRIAL_BUILDER_SETUP.md`.

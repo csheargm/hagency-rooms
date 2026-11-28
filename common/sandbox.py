@@ -2,8 +2,9 @@
 
 Two kinds of sandbox, both fresh for one use and killed in `finally`:
   - BUILD: the agent's tool loop. Egress denied, except the package indexes (EGRESS_ALLOW). Before
-    anything is uploaded, a blocked host is probed: unless it is plainly unreachable, the build is
-    refused (fail closed: an inconclusive probe is a refusal too).
+    anything is uploaded, a blocked host is probed: unless curl fails the way a refusal looks, the build
+    is refused (fail closed: an inconclusive probe is a refusal too). Only a smoke test: the
+    provider-side policy is what blocks, and it is verified at launch (ADR 0027).
   - TEST: no network at all; the pristine repo plus the validated patch, and the template's fixed
     test command.
 Nothing secret ever goes in: no environment variables are passed, and check_clean() refuses a sandbox
@@ -28,9 +29,15 @@ ROOT = "/home/user/repo"
 EGRESS_ALLOW = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
 PROBE_HOST = "example.com"                    # not allowed: it must not answer
 PROBE_CMD = f"curl -sS -o /dev/null -m 5 https://{PROBE_HOST}/"
-# curl's exits that mean "no route out" (resolve, connect, timeout, TLS cut, nothing back): only these pass.
-# Anything else (curl missing, a usage error, an answer) is inconclusive or open: refused (GPT review).
-BLOCKED_EXITS = {6, 7, 28, 35, 52, 56}
+# curl's exits that are CONSISTENT with "refused" (resolve failed, connect refused or unreachable, TLS cut, closed
+# with nothing back, reset): only these pass. They are not proof the firewall holds: a DNS or TLS failure on an
+# open network gives the same exits, so this is a smoke test that catches a plainly open sandbox, and the
+# provider-side egress policy is verified separately before launch (ADR 0027, GPT review round 2). A timeout
+# (curl's 28, or the probe hanging) is inconclusive; it and anything else (curl missing, a usage error, an
+# answer) is refused (GPT review; nightly review: fail closed).
+BLOCKED_EXITS = {6, 7, 35, 52, 56}
+PROBE_TIMEOUT_S = 15
+EGRESS_FAILED = "the sandbox's network check failed, so it was stopped for safety"
 ENV_CMD = "env"
 SAFE_ENV_RE = re.compile(r"^(PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|TERM|LANG|LC_[A-Z]+|HOSTNAME|_|"
                          r"PYTHON[A-Z_]*|PIP_[A-Z_]*|NODE_[A-Z_]*|NPM_CONFIG_[A-Z_]*|E2B_SANDBOX|E2B_SANDBOX_ID|"
@@ -147,14 +154,15 @@ def parse_capped(out: str) -> Result:
 
 
 async def check_egress(box) -> None:
-    """Refuse (SandboxError) unless a blocked host is plainly unreachable: a firewall that doesn't hold, or a
-    probe that can't tell, fails closed."""
+    """Refuse (SandboxError) unless the blocked host fails in a way consistent with a refusal (BLOCKED_EXITS). A
+    smoke test, not proof of the policy: it catches a host that answers, and a probe that can't tell (one that
+    times out or hangs) fails closed, but a DNS or TLS failure on an open network passes it too (ADR 0027)."""
     try:
-        probe = await box.run(PROBE_CMD, timeout=15)
+        probe = await box.run(PROBE_CMD, timeout=PROBE_TIMEOUT_S)
     except asyncio.TimeoutError:
-        return                    # it hung: unreachable, as it should be
+        raise SandboxError(EGRESS_FAILED) from None   # it hung: inconclusive, never a sign of "blocked"
     if probe.exit_code not in BLOCKED_EXITS:
-        raise SandboxError("the sandbox's network check failed, so it was stopped for safety")
+        raise SandboxError(EGRESS_FAILED)
 
 
 async def check_clean(box) -> None:

@@ -120,29 +120,37 @@ class Budget:
         os.replace(tmp, self.path)
 
     def _month(self) -> dict:
-        if self.data.get("month") != month(self.clock()):
+        now = month(self.clock())             # sampled once: the check and the new month agree
+        if self.data.get("month") != now:
             kept = {k: self.data[k] for k in ("paused_until", "share", "checked", "window") if k in self.data}
-            self.data = {"month": month(self.clock()), "tokens": 0, **kept}
+            self.data = {"month": now, "tokens": 0, **kept}
         return self.data
 
-    def add_tokens(self, n: float) -> None:
-        data = self._month()                  # first: a settle after midnight on the 1st counts in the new month
+    def _add(self, data: dict, n: float) -> None:
         data["tokens"] = max(0, int(data.get("tokens", 0)) + round(n))
         self._save()
 
-    def reserve(self, n: float) -> bool:
-        """Count `n` (an estimate, on the high side) before a call; False, and nothing counted, if it would
-        pass this month's token cap. Saved first, so a crash mid-call still leaves it counted."""
-        if int(self._month().get("tokens", 0)) + n > setting("TRIAL_MONTHLY_TOKENS"):
-            return False
-        self.add_tokens(n)
-        return True
+    def add_tokens(self, n: float) -> None:
+        self._add(self._month(), n)           # first: a settle after midnight on the 1st counts in the new month
+
+    def reserve(self, n: float) -> str | None:
+        """Count `n` (an estimate, on the high side) before a call: the month it was counted in, to settle
+        against; None, and nothing counted, if it would pass this month's token cap. The month is read once,
+        with the write (GPT review: sampled apart, a reservation just before midnight settled in the new
+        month). Saved first, so a crash mid-call still leaves it counted."""
+        data = self._month()
+        if int(data.get("tokens", 0)) + n > setting("TRIAL_MONTHLY_TOKENS"):
+            return None
+        self._add(data, n)
+        return data["month"]
 
     def settle(self, reserved: float, used: float, at: str | None = None) -> None:
-        """Ollama's own count replaces the estimate (a failed call keeps the estimate). `at`: the month it was
-        reserved in; after midnight on the 1st the estimate stays in that month and the new one isn't touched."""
-        if at is None or at == month(self.clock()):
-            self.add_tokens(max(0.0, used) - reserved)
+        """Ollama's own count replaces the estimate (a failed call keeps the estimate). `at`: the month
+        reserve() returned; after midnight on the 1st the estimate stays in that month and the new one isn't
+        touched. None: this month."""
+        data = self._month()
+        if at is None or at == data["month"]:
+            self._add(data, max(0.0, used) - reserved)
 
     def pause(self, seconds: float, why: str) -> None:
         seconds = min(max(MIN_PAUSE_S, seconds), MAX_PAUSE_S) if math.isfinite(seconds) else setting("TRIAL_PAUSE_S")

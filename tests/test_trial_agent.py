@@ -67,7 +67,7 @@ class Base(unittest.TestCase):
         self.agent = trial_agent.TrialAgent(self.client, lambda who: who in self.eligible, ask=ask, data_dir=self.dir,
                                             budget=self.budget)
         self.agent.started_ms = 0
-        repo = mock.patch.object(trial_turn.room_state, "repo_of", mock.AsyncMock(return_value="acme/app"))
+        repo = mock.patch.object(trial_turn.trial_binding.room_state, "binding_ref", mock.AsyncMock(return_value=("acme/app", "$bind")))
         repo.start()
         self.addCleanup(repo.stop)
 

@@ -43,7 +43,8 @@ OFF = "Builds by the server agent aren't available just now."
 NOT_FOR_YOU = "Builds by the server agent aren't available to your account."
 STARTED = "🛠️ Your server agent build has started: issue #{issue} in {repo}, \"{title}\". It usually takes a few minutes."
 DONE = ("✅ Your server agent build is done: pull request #{pr} in {repo}, for issue #{issue}. Changed: {files}. The tests "
-        "passed (run again in a separate sandbox with no network), and an **AI self-check** was posted on it as a "
+        "reported passing (run again in a separate sandbox with no network; code written to cheat could still fake "
+        "that, so a person reads the change before merging), and an **AI self-check** was posted on it as a "
         "comment, not an approval. **Ready: a person merges** (the trial never merges).\n\nThe self-check said: {review}")
 POSTED = "an **AI self-check** was posted on it as a comment, not an approval"
 NOT_POSTED = "the AI self-check couldn't be posted on it (read the change yourself)"
@@ -140,7 +141,7 @@ class BuildOffer:
     def queue_build(self, room_id: str, person: str, link: dict, caps: dict) -> str:
         usage = self.build_usage()
         state, said, n = self.build_jobs().enqueue(person, link["id"], room_id, int(caps["TRIAL_BUILD_QUEUE"]),
-                                                   admit=lambda now: self.unavailable(now, link), charge=lambda: usage.take(link["id"]))
+                                                   admit=lambda now: self.unavailable(now, link), charge=lambda job_id: usage.take(link["id"], job_id))
         if state == trial_jobs.REFUSED:              # paused, or no repo, by the latest heartbeat (GPT review)
             return said
         if state == trial_jobs.OFF:                  # the worker stopped while the gate was checked (GPT review)
@@ -186,6 +187,7 @@ class BuildOffer:
     async def relay_builds_once(self) -> int:
         """Say every piece of news not said yet; how many were said."""
         jobs, said = self.build_jobs(), 0
+        self.settle_charges(jobs)
         for job_id, job, event in jobs.news():
             link = github_link.link_of(job.get("visitor") or "")
             allowance = self.build_allowance(job.get("visitor") or "")
@@ -202,10 +204,24 @@ class BuildOffer:
             said += 1
         return said
 
+    def settle_charges(self, jobs: trial_jobs.Jobs) -> None:
+        """Charges whose enqueue never committed its job are given back (GPT review round 2). The pending charges
+        are read before the jobs: an enqueue still holding the jobs lock has committed or failed by then."""
+        usage = self.build_usage()
+        pending = usage.pending_charges()
+        if pending:
+            for job_id in usage.settle_charges(pending, set(jobs.all())):
+                log.warning("trial build %s: charged but never queued; given back", job_id)
+
     def refund(self, jobs: trial_jobs.Jobs, job_id: str, job: dict) -> None:
-        """Give the build back on the day it was charged (marked on the job first: never twice)."""
-        if (day := jobs.mark_refunded(job_id)) and job.get("github_id") is not None:
-            self.build_usage().give_back(int(job["github_id"]), day)
+        """Give the build back on the day it was charged: the usage first (once per job id, in one write), then
+        the job marked. A crash between the two leaves the news unsaid, so the next round retries it and the
+        give-back is a no-op (nightly review: marking first could lose the refund for good)."""
+        if not job.get("charged") or job.get("refunded"):
+            return
+        if job.get("github_id") is not None:
+            self.build_usage().give_back(int(job["github_id"]), str(job["charged"]), job_id)
+        jobs.mark_refunded(job_id)
 
     async def relay_builds(self) -> None:
         while True:

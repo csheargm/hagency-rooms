@@ -13,20 +13,18 @@ review rule as a repo admin (`gh pr merge --admin`).
     merge of a PR into its own base meets anyway, and every required check passed.
 """
 import asyncio
-import json
-import os
-import tempfile
 import urllib.parse
 
+
+from adapters.agents import solo_protection_shape
+from adapters.agents.solo_room_check import StopBatch, room_allows
+from adapters.agents.solo_bypass_write import NOT_FOUND, Unsure, read_actors, response_of, write_checked
 from common import github
 from common.github import GitHubError, run, run_json
-from common.solo_review import ADMIN_BYPASS, NO_BYPASS, TASK_KIND, checks_state, is_admin_bypass
+from common.solo_review import ADMIN_BYPASS, NO_BYPASS, TASK_KIND, UNSURE, checks_state, is_admin_bypass
 
-NOT_ADMIN = ("your GitHub account can't change {repo}'s rules (it must be the repo's admin; GitHub said: {why}). "
-             "A repo admin adds the bypass on GitHub instead")
 ORG_RULE = "an organization ruleset requires the review on {repo}; an organization owner adds the bypass there"
 CAN_BYPASS = ("always", "pull_requests_only")
-ACTOR_FIELDS = ("actor_id", "actor_type", "bypass_mode")
 PAGE = 100
 # Rule types a squash merge of a PR into its own base meets anyway; anything else (a merge queue, code scanning,
 # deployments, ...) would be skipped by --admin, so then the merge is a person's.
@@ -34,6 +32,14 @@ SAFE_RULES = {"pull_request", "deletion", "non_fast_forward", "required_linear_h
               "required_status_checks"}
 MERGE_STATES = ("BLOCKED", "CLEAN", "HAS_HOOKS")   # never BEHIND, DIRTY, UNSTABLE, UNKNOWN or DRAFT
 CHECK_WAIT_S, CHECK_POLL_S = 600, 20
+ROOM_STOPPED = "the room stopped, or solo review was switched off, while the checks ran"
+ADD_STOPPED = ("solo review was switched off (or on again), or the room's repo changed, since the 👍, so I left the "
+               "ruleset \"{name}\" as it was; a new 👍 is needed")
+BYPASS_TRIES = 3                                   # writes of the bypass list a concurrent change may undo
+RACED = ("someone else changed the bypass list of the ruleset \"{name}\" on {repo} while I updated it, {n} times; "
+         "check its Bypass list on GitHub, then switch solo review off and on again")
+STRICT = ("{repo}'s rules require PR #{pr} to be up to date with {branch}. --admin would skip that, and {branch} can "
+          "move while it merges, so a repo admin merges it on GitHub (update the branch first if it is behind)")
 
 
 def _repo(task: dict) -> str:
@@ -65,49 +71,28 @@ async def review_rulesets(agent: str, repo: str) -> list[tuple[int, str]]:
     return sorted(found.items())
 
 
-async def _put_bypass(agent: str, repo: str, rid: int, actors: list[dict]) -> None:
-    """Only bypass_actors is sent: GitHub keeps the ruleset's rules and conditions as they are."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump({"bypass_actors": actors}, f)
-    try:
-        await run(["api", "-X", "PUT", f"repos/{repo}/rulesets/{rid}", "--input", f.name], agent)
-    except GitHubError as e:
-        raise ValueError(NOT_ADMIN.format(repo=repo, why=str(e)[:200])) from e
-    finally:
-        os.unlink(f.name)
-
-
-async def _admin_of(agent: str, repo: str) -> bool:
-    """This account still administers the repo (review: GitHub also says 404 for a ruleset it may no longer see)."""
-    try:
-        info = await run_json(["api", f"repos/{repo}"], agent)
-    except GitHubError:
-        return False                          # can't tell: the ruleset is kept on record, never dropped blind
-    return isinstance(info, dict) and (info.get("permissions") or {}).get("admin") is True
-
-
-async def _change_one(agent: str, repo: str, rid: int, on: bool) -> str:
-    """"changed", "already" or "" (nothing of Hagency's there: "gone" when taking it out) for one ruleset; raises
-    ValueError with what is wrong."""
-    try:
-        rs = await run_json(["api", f"repos/{repo}/rulesets/{rid}"], agent)
-    except GitHubError as e:
-        if not on and "404" in str(e) and await _admin_of(agent, repo):   # deleted (or another repo's): nothing left
+async def _change_one(agent: str, repo: str, rid: int, on: bool, still=None) -> str:
+    """"changed", "already" or "gone" (nothing of Hagency's there to take out) for one ruleset; else ValueError. No
+    ETag on rulesets, so each write is read back (nightly review): one undone meanwhile is tried again, bounded; one
+    landing between our read and our write (one round trip) can't be seen: ADR 0023 says so. still: the room read
+    once more right before each add (solo_review.add_allowed; GPT review round 4)."""
+    name: object = rid
+    for _ in range(BYPASS_TRIES):
+        rs, actors = await read_actors(agent, repo, rid, on)
+        if rs is None or not on and ADMIN_BYPASS not in actors:
             return "gone"
-        raise
-    if not isinstance(rs, dict) or not isinstance(rs.get("bypass_actors"), list):   # shown to admins only
-        raise ValueError(NOT_ADMIN.format(repo=repo, why="the ruleset's bypass list isn't readable"))
-    actors = [{k: a.get(k) for k in ACTOR_FIELDS} for a in rs["bypass_actors"] if isinstance(a, dict)]
-    if on and any(is_admin_bypass(a) for a in actors):
-        return "already"
-    if on and (more := beyond_review(rs.get("rules") or [], checks_ok=False)):   # GPT review: a bypass covers the WHOLE ruleset
-        raise ValueError(f"the ruleset \"{rs.get('name', rid)}\" on {repo} also requires {', '.join(more)}, which a "
-                         "bypass would skip too. Put the review rule in a ruleset of its own, then switch solo review "
-                         "off and on again")
-    if not on and ADMIN_BYPASS not in actors:
-        return "gone"
-    await _put_bypass(agent, repo, rid, [*actors, ADMIN_BYPASS] if on else [a for a in actors if a != ADMIN_BYPASS])
-    return "changed"
+        name = rs.get("name", rid)
+        if on and any(is_admin_bypass(a) for a in actors):
+            return "already"
+        if on and (more := beyond_review(rs.get("rules") or [], checks_ok=False)):   # GPT review: a bypass covers the WHOLE ruleset
+            raise ValueError(f"the ruleset \"{name}\" on {repo} also requires {', '.join(more)}, which a "
+                             "bypass would skip too. Put the review rule in a ruleset of its own, then switch solo review "
+                             "off and on again")
+        if on and not await room_allows(still):
+            raise StopBatch(ADD_STOPPED.format(name=name))   # round 9: a denial stops the batch, not just this one
+        if await write_checked(agent, repo, rid, name, actors, on):
+            return "changed"                  # ours holds; a later change by someone else is theirs and stays
+    raise ValueError(RACED.format(name=name, repo=repo, n=BYPASS_TRIES))
 
 
 async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
@@ -120,16 +105,19 @@ async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
         targets = await review_rulesets(agent, repo)
     else:
         targets = [(i, "Repository") for i in task.get("rulesets") or [] if isinstance(i, int)]
-    done: dict[str, list[int]] = {"changed": [], "already": [], "gone": []}
+    done: dict[str, list[int]] = {"changed": [], "already": [], "gone": [], UNSURE: []}
     errors: list[str] = []
     for rid, source in targets:
         try:
             if source != "Repository":
                 raise ValueError(ORG_RULE.format(repo=repo))
-            if outcome := await _change_one(agent, repo, rid, on):
+            if outcome := await _change_one(agent, repo, rid, on, task.get("_still")):
                 done[outcome].append(rid)
         except (ValueError, GitHubError) as e:
+            done[UNSURE] += [rid] if isinstance(e, Unsure) else []   # reported, never raised away
             errors.append(str(e)[:300])
+            if isinstance(e, StopBatch):
+                break
     if errors and not any(done.values()):
         raise ValueError("; ".join(dict.fromkeys(errors)))
     if errors:
@@ -180,25 +168,32 @@ def required_checks_passed(rules: list[dict], rollup: object, classic: list[str]
     return all(name in ran and checks_state([ran[name]]) == "passed" for name in [*needed, *classic])
 
 
+NOT_PROTECTED, OK = "Branch not protected", 200   # GitHub's documented 404 message for a branch with no protection
 CLASSIC_EXTRA = {"required_signatures": "signed commits", "required_conversation_resolution": "resolved conversations",
                  "lock_branch": "a locked branch", "block_creations": "blocked creations"}
 
 
 async def classic_protection(agent: str, repo: str, branch: str) -> dict:
-    """The branch's classic protection ({} when it has none). Unreadable (not admin): ValueError."""
+    """The branch's classic protection ({} when it has none), from ONE response's status and body (GPT review round
+    4): none only on GitHub's 404 saying NOT_PROTECTED; any other 404 (one hiding what this credential can't see), a
+    200 that isn't a real protection object (round 5: `{}`, a message, `checks: [null]`; solo_protection_shape), or
+    no response: ValueError, and a person merges."""
+    path = f"repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"
     try:
-        info = await run_json(["api", f"repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"], agent)
+        status, body = response_of(await run(["api", path, "--include"], agent))
     except GitHubError as e:
-        if "404" in str(e):                   # "Branch not protected": rulesets only (or nothing)
+        status, body = response_of(e.stdout)
+        if status == NOT_FOUND and isinstance(body, dict) and body.get("message") == NOT_PROTECTED:
             return {}
         raise ValueError(f"couldn't read {repo}'s branch protection, so a person merges ({str(e)[:120]})") from e
-    return info if isinstance(info, dict) else {}
+    if status != OK or not isinstance(body, dict):
+        raise ValueError(f"couldn't read {repo}'s branch protection (HTTP {status}), so a person merges")
+    return solo_protection_shape.checked(repo, body, path)
 
 
-async def classic_checks(agent: str, repo: str, branch: str) -> list[str]:
-    """The checks classic branch protection requires on the branch. Raises ValueError when it also requires what
-    --admin would skip beyond reviews and checks (review: signed commits, resolved conversations, push limits)."""
-    prot = await classic_protection(agent, repo, branch)
+def classic_checks(repo: str, prot: dict) -> list[str]:
+    """The checks classic branch protection (prot) requires on the branch. Raises ValueError when it also requires
+    what --admin would skip beyond reviews and checks (review: signed commits, resolved conversations, push limits)."""
     extra = [word for key, word in CLASSIC_EXTRA.items() if isinstance(prot.get(key), dict) and prot[key].get("enabled")]
     extra += ["limits on who may push"] if prot.get("restrictions") else []
     extra += ["a code owner's review"] if (prot.get("required_pull_request_reviews") or {}).get(
@@ -213,11 +208,23 @@ async def classic_checks(agent: str, repo: str, branch: str) -> list[str]:
     return [*(req.get("contexts") or []), *(c.get("context") for c in checks)]
 
 
+def must_be_current(rules: list[dict], prot: dict) -> bool:
+    """A ruleset or classic protection requires the PR to be up to date with its base ("strict" checks), which
+    --admin would skip (nightly review: GitHub may say BLOCKED, not BEHIND, while a review is also missing)."""
+    return any(r.get("type") == "required_status_checks" and (r.get("parameters") or {}).get(
+        "strict_required_status_checks_policy") is True for r in rules) or \
+        (prot.get("required_status_checks") or {}).get("strict") is True
+
+
+async def _pr_info(agent: str, repo: str, pr: int) -> dict:
+    return await run_json(["pr", "view", str(pr), "-R", repo, "--json", "state,mergeable,mergeStateStatus,"
+                           "headRefOid,baseRefName,reviewDecision,statusCheckRollup"], agent)
+
+
 async def _ready_pr(agent: str, repo: str, pr: int) -> dict:
     """The PR once every check finished (waits up to CHECK_WAIT_S); raises ValueError when it can't merge."""
     for _ in range(CHECK_WAIT_S // CHECK_POLL_S):
-        info = await run_json(["pr", "view", str(pr), "-R", repo, "--json", "state,mergeable,mergeStateStatus,"
-                               "headRefOid,baseRefName,reviewDecision,statusCheckRollup"], agent)
+        info = await _pr_info(agent, repo, pr)
         if checks_state(info.get("statusCheckRollup")) != "pending":
             return info
         await asyncio.sleep(CHECK_POLL_S)
@@ -225,13 +232,9 @@ async def _ready_pr(agent: str, repo: str, pr: int) -> dict:
                      "merges it on GitHub")
 
 
-async def admin_merge(agent: str, repo: str, n: int, pr: int, sha: str, still=None) -> dict:
-    """Solo mode's merge past the review rule as an admin: the reviewed commit, into the default branch, every
-    check green, and only when the review is the only rule --admin would skip. still: the agent adapter's own
-    re-read of the room (Autonomous, solo review on), asked again right before the merge (GPT review: the wait
-    for checks may be long)."""
-    branch = await _default_branch(agent, repo)
-    info = await _ready_pr(agent, repo, pr)
+async def _gate(agent: str, repo: str, pr: int, sha: str, branch: str, info: dict) -> list[dict]:
+    """The branch's rules, once the PR (info) is at the reviewed commit into `branch`, every check green, and the
+    review is the only rule --admin would skip; else ValueError."""
     if (info.get("state") != "OPEN" or info.get("mergeable") != "MERGEABLE" or info.get("headRefOid") != sha
             or info.get("baseRefName") != branch or info.get("mergeStateStatus") not in MERGE_STATES):
         raise ValueError(f"GitHub says PR #{pr} isn't ready at the reviewed commit into {branch}")
@@ -240,11 +243,35 @@ async def admin_merge(agent: str, repo: str, n: int, pr: int, sha: str, still=No
     rules = await branch_rules(agent, repo, branch)
     if other := beyond_review(rules):
         raise ValueError(f"{repo}'s rules also require {', '.join(other)}, which --admin would skip; a person merges")
-    if not required_checks_passed(rules, info.get("statusCheckRollup"), await classic_checks(agent, repo, branch)):
+    prot = await classic_protection(agent, repo, branch)
+    if not required_checks_passed(rules, info.get("statusCheckRollup"), classic_checks(repo, prot)):
         raise ValueError(f"a check {repo}'s rules require hasn't passed on PR #{pr}")
+    if must_be_current(rules, prot):          # GPT review: a compare first still raced a base that moved after it,
+        raise ValueError(STRICT.format(pr=pr, branch=branch, repo=repo))   # and GitHub has no "only if base is X"
+    return rules
+
+
+async def _room_still(still) -> None:
+    """still: the agent adapter's one-read check of the room (solo_review.still_allowed); False: no merge."""
+    if not await room_allows(still):
+        raise ValueError(ROOM_STOPPED)
+
+
+async def admin_merge(agent: str, repo: str, n: int, pr: int, sha: str, still=None) -> dict:
+    """Solo mode's merge past the review rule as an admin: the reviewed commit, into the default branch, every
+    check green, and only when the review is the only rule --admin would skip. still: the agent adapter's own
+    re-read of the room (Autonomous, solo review on), asked again right before the merge (GPT review: the wait
+    for checks may be long). Then the default branch, the PR's base and the branch's rules are read once more
+    (GPT review: a retarget or a tightened rule meanwhile), and the room once more after those reads, right before
+    the merge (GPT review round 3: a stop during them); a change after the last reads isn't seen (ADR 0023)."""
+    branch = await _default_branch(agent, repo)
+    rules = await _gate(agent, repo, pr, sha, branch, await _ready_pr(agent, repo, pr))
     if not await can_bypass(agent, repo, rules):
         raise ValueError(NO_BYPASS)
-    if callable(still) and not await still():
-        raise ValueError("the room stopped, or solo review was switched off, while the checks ran")
+    await _room_still(still)
+    if await _default_branch(agent, repo) != branch:
+        raise ValueError(f"{repo}'s default branch changed while PR #{pr}'s checks ran; a person merges")
+    await _gate(agent, repo, pr, sha, branch, await _pr_info(agent, repo, pr))
+    await _room_still(still)
     await run(["pr", "merge", str(pr), "-R", repo, "--squash", "--admin", "--match-head-commit", sha], agent)
     return {"kind": "merge", "issue": n, "pr": pr, "line": f"merged PR #{pr} (closes #{n}; solo review)"}

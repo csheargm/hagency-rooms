@@ -1,5 +1,7 @@
 """Shared pieces for trial builds' tests (ADR 0027): a demo template, a scripted builder model, the
 sandboxes' fake commands and the worker's dependencies, all in memory. No tests of its own."""
+import base64
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -17,6 +19,7 @@ from server import trial_build_config
 from server import trial_github
 from server import trial_jobs
 from server import trial_pool
+from server import trial_verdict
 from tests.fake_trial_github import FakeTrialGitHub, tarball
 
 REPO = "hagency-trials/demo-1"
@@ -70,18 +73,30 @@ FIX = (tool("read_file", path="src/calc.py"), tool("write_file", path="src/calc.
        tool("run", command="python -m pytest -q"), tool("finish", summary="add() now adds."))
 
 
-def junit(passed: int = 1, failed: int = 0, skipped: int = 0) -> str:
-    """pytest's JUnit report, as --junitxml writes it."""
-    return (f'<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" '
-            f'failures="{failed}" skipped="{skipped}" tests="{passed + failed + skipped}" time="0.01"></testsuite></testsuites>')
+def harness_args(cmd: str) -> dict | None:
+    """The harness's arguments, when `cmd` is the TEST sandbox's harness command (trial_verdict.Run.command)."""
+    if not cmd.startswith(trial_verdict.HARNESS_PYTHON):
+        return None
+    return json.loads(base64.b64decode(cmd.rsplit(" ", 1)[-1]))
+
+
+def signed_verdict(box, args: dict, outcome: str = "passed", **over) -> str:
+    """What the real harness prints: every template test with `outcome`, signed with the uploaded key."""
+    key = box.files.pop(args["key_file"])                   # the harness deletes it first thing
+    tests = trial_verdict.expected_tests({p: ("100644", d) for p, d in box.files.items()})
+    verdict = {"nonce": args["nonce"], "exit": 0 if outcome == "passed" else 1, "timeout": False, "lingering": False,
+               "finished": True, "session": outcome, "tampered": False, "guarded": True,
+               "results": {t: outcome for t in tests}, "collected": sorted(tests), "bad": 0, "overflow": False, **over}
+    body = base64.b64encode(json.dumps(verdict).encode()).decode()
+    return f"{args['mark']} {body} {trial_verdict.sign(key, body)}"
 
 
 def on_run(box, cmd):
-    """The template's commands: the fixed test command passes only once add() adds."""
-    if box.kind == sandbox.TEST and cmd == f"{trial_build_config.test_command()} --junitxml={trial_build.REPORT}":
+    """The template's commands: the harnessed test command passes only once add() adds."""
+    args = harness_args(cmd)
+    if box.kind == sandbox.TEST and args and args["cmd"] == trial_build_config.test_command():
         ok = box.files.get("src/calc.py") == FIXED.encode()
-        box.outside[trial_build.REPORT] = junit(passed=int(ok), failed=int(not ok)).encode()
-        return sandbox.Result(0 if ok else 1, "1 passed" if ok else "1 failed")
+        return sandbox.Result(0, signed_verdict(box, args, "passed" if ok else "failed"))
     return sandbox.Result(0, "1 passed (the build sandbox says so; it is never believed)")
 
 

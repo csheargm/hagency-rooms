@@ -3,13 +3,15 @@ the review rule's bypass for repo admins is added without touching anything else
 taken out, a solo verdict is a comment, and an admin merge never skips a red check or a rule beyond the review.
 Run: .venv/bin/python -m unittest tests.test_solo_github"""
 import asyncio
+import contextlib
 import json
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from adapters.agents import solo_github, tasks
+from adapters.agents import solo_bypass_write, solo_github, tasks
 from common import github, solo_review
+from tests.test_solo_classic_status import protection_response
 
 REPO = "o/r"
 OTHER = {"actor_id": 9, "actor_type": "Team", "bypass_mode": "always"}
@@ -23,15 +25,12 @@ def solo_github_state(events):
 
 class FakeGitHub:
     def __init__(self, bypass=None, source="Repository", can_bypass="pull_requests_only", readable=True, extra_rules=()):
-        self.rulesets = {i: {"id": i, "current_user_can_bypass": can_bypass} for i in (42, 43)}
-        for rs in self.rulesets.values():
-            if readable:
-                rs["bypass_actors"] = list(bypass or [])
+        self.rulesets = {i: {"id": i, "current_user_can_bypass": can_bypass,
+                             **({"bypass_actors": list(bypass or [])} if readable else {})} for i in (42, 43)}
         self.rules = [{"type": "pull_request", "ruleset_id": 42, "ruleset_source_type": source},
                       {"type": "deletion", "ruleset_id": 42}, *extra_rules]
         self.puts, self.ran, self.pr, self.protection = [], [], {}, None   # None: no classic protection (404)
-        self.missing: set[int] = set()                                       # rulesets deleted on GitHub
-        self.admin = True
+        self.missing, self.admin = set(), True                               # rulesets deleted on GitHub
 
     async def run_json(self, args, agent=None):
         if args[:2] == ["repo", "view"]:
@@ -40,10 +39,8 @@ class FakeGitHub:
             return self.rules
         if args[1] == f"repos/{REPO}":
             return {"permissions": {"admin": self.admin}}
-        if args[1] == f"repos/{REPO}/branches/main/protection":
-            if self.protection is None:
-                raise solo_github.GitHubError("gh: Branch not protected (HTTP 404)")
-            return self.protection
+        if args[1] == f"repos/{REPO}/rulesets?per_page=100&includes_parents=false":   # _listed_without
+            return [{"id": i} for i in self.rulesets if i not in self.missing]
         if args[1].startswith(f"repos/{REPO}/rulesets/") and int(args[1].rsplit("/", 1)[1]) in self.missing:
             raise solo_github.GitHubError("gh: Not Found (HTTP 404)")
         if args[1].startswith(f"repos/{REPO}/rulesets/"):
@@ -53,14 +50,25 @@ class FakeGitHub:
         raise AssertionError(args)
 
     async def run(self, args, agent=None, **kw):
+        if args[1].endswith("/protection"):   # classic_protection: one response, status line and body
+            return protection_response(self.protection, path=args[1])
+        if "--silent" in args and int(args[1].rsplit("/", 1)[1]) in self.missing:   # read_status: GitHub's own 404
+            raise solo_github.GitHubError("gh: Not Found (HTTP 404)", "HTTP/2.0 404 Not Found\n")   # (else: "")
         self.ran.append(args)
         if args[:3] == ["api", "-X", "PUT"]:
             with open(args[args.index("--input") + 1]) as f:
                 self.puts.append((args[3], json.load(f)))
+            self.rulesets[int(args[3].rsplit("/", 1)[1])]["bypass_actors"] = list(self.puts[-1][1]["bypass_actors"])
         return ""
 
     def patch(self):
-        return mock.patch.multiple(solo_github, run_json=self.run_json, run=self.run)
+        return patch_gh(run_json=self.run_json, run=self.run)
+
+
+@contextlib.contextmanager
+def patch_gh(**fakes):                        # run_json and run, in both modules that call gh
+    with mock.patch.multiple(solo_github, **fakes), mock.patch.multiple(solo_bypass_write, **fakes):
+        yield
 
 
 class Ruleset(unittest.TestCase):
@@ -95,8 +103,8 @@ class Ruleset(unittest.TestCase):
         gh = FakeGitHub()
 
         async def refused(args, agent=None, **kw):
-            raise solo_github.GitHubError("HTTP 403: Resource not accessible")
-        with mock.patch.multiple(solo_github, run_json=gh.run_json, run=refused):
+            raise solo_github.GitHubError("gh: Resource not accessible (HTTP 403)", "HTTP/2.0 403 Forbidden\n")
+        with patch_gh(run_json=gh.run_json, run=refused):
             with self.assertRaisesRegex(ValueError, "repo's admin.*403"):
                 asyncio.run(solo_github.ruleset("cx-agent", "codex", None, {"repo": REPO, "on": True}))
 
@@ -166,10 +174,10 @@ class AdminMerge(unittest.TestCase):
 
     def test_a_check_classic_protection_requires_must_be_there(self):
         gh = FakeGitHub()
-        gh.protection = {"required_status_checks": {"contexts": ["deploy"]}}
+        gh.protection = {"required_status_checks": {"strict": False, "contexts": ["deploy"]}}
         with self.assertRaisesRegex(ValueError, "require hasn't passed"):
             self.merge(gh)
-        gh.protection["required_status_checks"] = {"checks": [{"context": "ci", "app_id": 15368}]}
+        gh.protection["required_status_checks"] = {"strict": False, "contexts": [], "checks": [{"context": "ci", "app_id": 15368}]}
         with self.assertRaisesRegex(ValueError, "one particular app"):
             self.merge(gh)
 
@@ -207,9 +215,9 @@ class AdminMerge(unittest.TestCase):
 
         async def run_json(args, agent=None):
             if args[:2] == ["pr", "view"]:
-                return {**pr, "statusCheckRollup": next(states)}
+                return {**pr, "statusCheckRollup": next(states, GREEN)}
             return await FakeGitHub.run_json(gh, args, agent)
-        with mock.patch.multiple(solo_github, run_json=run_json, run=gh.run), \
+        with patch_gh(run_json=run_json, run=gh.run), \
                 mock.patch.object(solo_github.asyncio, "sleep", mock.AsyncMock()):
             asyncio.run(solo_github.admin_merge("cx-agent", REPO, 7, 9, "abc"))
         self.assertIn("--admin", gh.ran[-1])

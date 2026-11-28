@@ -137,7 +137,7 @@ class Loop(Progress, Boards, Chat, Settings, Planner, Understanding, Follow, Voi
         if lifecycle.is_stale(event, self.started_ms) and not self.awaited_solo(event) or not self.sync_point.first_time(event.event_id):
             return                            # awaited_solo: a ruleset answer sent while @pm restarted (pm_solo_rules)
         result = event.source.get("content", {}).get(github.RESULT_KEY)
-        if isinstance(result, dict) and event.sender in self.agents_in(room):
+        if isinstance(result, dict) and (event.sender in self.agents_in(room) or self.awaited_solo(event)):   # owner left
             await self.guarded(self.take_result(room, event.sender, result))
         elif self.is_person(room, event.sender):
             try:

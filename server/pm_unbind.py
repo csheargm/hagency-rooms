@@ -142,7 +142,7 @@ class RepoRemoval:
     async def write_unbound(self, rid: str, sender: str, seen: str) -> str | None:
         """The binding with no repo, read and written under the binding lock (pm_settings.write_level);
         the requester is re-read just before the write (GPT review: a demotion while it waited counts)."""
-        async with self.__dict__.setdefault("_binding_lock", asyncio.Lock()):
+        async with room_state.binding_lock(self):
             try:
                 repo, _ = await room_state.binding_of(self.client, rid, strict=True)
                 if repo is None:

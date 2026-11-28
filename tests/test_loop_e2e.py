@@ -51,6 +51,11 @@ def make_fake_github(tmp: Path) -> dict:
 
 
 def wait_for(token, room_id, pred, what, since_ts):
+    return wait_for_event(token, room_id, pred, what, since_ts).get("content", {}).get("body", "")
+
+
+def wait_for_event(token, room_id, pred, what, since_ts):
+    """The newest message since `since_ts` that `pred(sender, body)` accepts, waited for."""
     deadline = time.time() + STEP_TIMEOUT_S
     while time.time() < deadline:
         for ev in api("GET", f"/_matrix/client/v3/rooms/{room_id}/messages?dir=b&limit=50", token)["chunk"]:
@@ -58,7 +63,7 @@ def wait_for(token, room_id, pred, what, since_ts):
             if body.lstrip("* ").startswith("📋"):
                 continue                     # the live status board repeats step words; not a step itself
             if ev.get("origin_server_ts", 0) >= since_ts and pred(ev["sender"], body):
-                return body
+                return ev
         time.sleep(2)
     raise AssertionError(f"timed out waiting for: {what}")
 
@@ -66,9 +71,8 @@ def wait_for(token, room_id, pred, what, since_ts):
 def confirm_latest(anna, room_id, words, ts):
     """anna reacts ✅ to @pm's newest message containing `words` (test_demo_e2e, test_pm_e2e)."""
     pm = f"@pm:{SERVER_NAME}"
-    wait_for(anna, room_id, lambda s, b: s == pm and words in b, words, ts)
-    evs = api("GET", f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id)}/messages?dir=b&limit=20", anna)["chunk"]
-    target = next(e for e in evs if e["sender"] == pm and words in e.get("content", {}).get("body", ""))
+    # the event wait_for found itself: a second, shorter read could miss it or pick the status board (nightly review)
+    target = wait_for_event(anna, room_id, lambda s, b: s == pm and words in b, words, ts)
     api("PUT", f"/_matrix/client/v3/rooms/{urllib.parse.quote(room_id)}/send/m.reaction/r{time.time_ns()}", anna,
         {"m.relates_to": {"rel_type": "m.annotation", "event_id": target["event_id"], "key": "✅"}})
     return target["content"]["body"]

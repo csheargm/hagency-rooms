@@ -268,7 +268,7 @@ async function show() {
   const typing = document.activeElement && document.activeElement.id;
   const sameCode = typing === "ghcode" && s.github && s.github.code === $("ghcode").value   // a code gone: redrawn
     || typeof ghCodeKept === "function" && ghCodeKept(typing, s, typing && $(typing).value);   // My agents' code too
-  const fields = ["repo", "newagent", "newkind", "newmodel", "newbase", "trialmodel"];
+  const fields = ["repo", "newagent", "newkind", "newmodel", "newbase"];   // trialmodel: kept by drawMine, not the panel
   if (typing && (fields.includes(typing) || sameCode || typing.startsWith("rename-"))) return;   // don't wipe what's being typed
   $("me").textContent = "";
   $("title").textContent = s.room;
@@ -291,7 +291,7 @@ async function show() {
 function personal(s) {
   $("sub").innerHTML = '<span class="chip">Your agents and GitHub, the same in every room</span>';
   $("who").innerHTML = `<span class="chip">${esc(s.user)}</span>`;
-  $("agents").innerHTML = card("agentCards", s) + (typeof trialCard === "function" ? trialCard(s.trial) : "") + card("githubCard", s);
+  (typeof drawMine === "function" ? drawMine : (p, mine, t, gh) => { p.innerHTML = mine + gh; })($("agents"), card("agentCards", s), s.trial, card("githubCard", s));
   $("controls").innerHTML = $("waiting").innerHTML = "";
   if (typeof showCards === "function") showCards(null);
   $("p").innerHTML = "";

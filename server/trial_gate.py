@@ -6,14 +6,16 @@ the account they proved is theirs), whose GitHub account is at least TRIAL_MIN_A
 Matrix id: the person's tier sets how many a UTC day and how many ever (trial_tiers.BUILDS_DAY /
 BUILDS_TOTAL, free: 3 and 10), and TRIAL_BUILDS_PER_DAY for the whole server (20), which the
 operator's demo allowlist bypasses.
-A build is counted when it is queued, and never given back: a failed build still cost something.
+A build is counted when it is queued; only one the server failed (trial_build.REFUNDED) is given back.
 The caps come from the worker's heartbeat (trial_build_config.caps), so they live in trial.env only.
 
 The account's age: GitHub's public GET /user/<id> (no token), read once a day per account.
 """
 import asyncio
+import copy
 import datetime
 import json
+import logging
 import os
 import threading
 import time
@@ -24,6 +26,9 @@ from pathlib import Path
 from common import github_app
 from common import identity
 from common.bridge_config import ROOT, SERVER_NAME
+from server import trial_jobs
+
+log = logging.getLogger("loop")
 
 USAGE_FILE = ROOT / "data" / "trial-build-usage.json"
 AGE_CACHE_S = 24 * 3600
@@ -36,6 +41,12 @@ TOO_NEW = "Builds need a GitHub account at least {days} days old; yours is {age}
 PER_DAY = "You've used today's {n} server agent builds. They come back at 00:00 UTC."
 TOTAL = "You've used all {n} of your server agent builds. To keep building, use your own agent (type \"bring my own\")."
 SERVER = "This server has used all of today's server agent builds. Please try again tomorrow (after 00:00 UTC)."
+CLOCK_MARGIN_S = 24 * 3600            # @pm's and the worker's clocks, and markers kept by whole UTC days
+# a refund marker is kept this long after the refund: past every job that could replay it (GPT review round 2:
+# kept 30 days from the charge, an untold job kept 90 days could be refunded twice)
+REFUND_KEEP_S = trial_jobs.UNTOLD_KEEP_S + CLOCK_MARGIN_S
+# a charge whose job is missing within this long of it was never committed (the worker prunes none sooner)
+CHARGE_SURE_S = trial_jobs.KEEP_S - CLOCK_MARGIN_S
 _ages: dict[int, tuple[float, float | None]] = {}     # github id → (read at, created at)
 
 
@@ -76,36 +87,85 @@ class Usage:
             self.data = {}
 
     def _today(self) -> dict:
-        if self.data.get("day") != day(self.clock()):
-            self.data = {"day": day(self.clock()), "server": 0, "today": {}, "total": self.data.get("total") or {}}
-        return self.data
+        """A copy to change (GPT review): self.data is replaced only once that copy is on disk, so a failed
+        write leaves memory as the disk is and a retry on this same object does the change again."""
+        d, now = copy.deepcopy(self.data), day(self.clock())
+        if d.get("day") != now:
+            d = {"day": now, "server": 0, "today": {}, "total": d.get("total") or {},
+                 "refunds": d.get("refunds") or {}, "charges": d.get("charges") or {}}
+        return d
 
     def counts(self, github_id: int) -> tuple[int, int, int]:
         with self.lock:
             d, key = self._today(), str(github_id)
             return int(d["today"].get(key, 0)), int(d["total"].get(key, 0)), int(d.get("server", 0))
 
-    def give_back(self, github_id: int, charged_on: str) -> None:
+    def give_back(self, github_id: int, charged_on: str, job_id: str) -> None:
         """A build the server failed (trial_build.REFUNDED) doesn't count: always against the total, and against
-        the day only if it was charged today (a refund never lowers a later day's count)."""
+        the day only if it was charged today (a refund never lowers a later day's count). Once per job, in the
+        same write as the counts: a refund retried after a crash (pm_build.refund) gives nothing back twice."""
         with self.lock:
-            d, key = self._today(), str(github_id)
-            for where in (d["total"], *((d["today"],) if charged_on == d["day"] else ())):
-                if int(where.get(key, 0)) > 0:
-                    where[key] = int(where[key]) - 1
-            if charged_on == d["day"]:
-                d["server"] = max(0, int(d.get("server", 0)) - 1)
-            self._save(d)
+            d = self._today()
+            if job_id in (d.get("refunds") or {}):
+                return
+            self._give(d, str(github_id), charged_on, job_id)
+            self._publish(d)
 
-    def take(self, github_id: int) -> str:
-        """Count one build; the day it was counted on (kept with the job, for an exact refund)."""
+    def _give(self, d: dict, key: str, charged_on: str, job_id: str) -> None:
+        """One give-back into `d`, marked by job id on the day it was given (kept REFUND_KEEP_S from then)."""
+        cutoff = day(self.clock() - REFUND_KEEP_S)
+        refunds = {j: on for j, on in (d.get("refunds") or {}).items() if str(on) >= cutoff}
+        refunds[job_id] = d["day"]
+        d["refunds"] = refunds
+        for where in (d["total"], *((d["today"],) if charged_on == d["day"] else ())):
+            if int(where.get(key, 0)) > 0:
+                where[key] = int(where[key]) - 1
+        if charged_on == d["day"]:
+            d["server"] = max(0, int(d.get("server", 0)) - 1)
+
+    def pending_charges(self) -> set[str]:
+        """Job ids charged by take() whose job @pm hasn't yet seen in the jobs file."""
+        with self.lock:
+            return set(self.data.get("charges") or {})
+
+    def settle_charges(self, pending: set[str], committed: set[str]) -> list[str]:
+        """`pending` (read before the jobs file): a charge whose job is there is the job's to refund and dropped;
+        one whose job is missing was never committed (the enqueue's write failed) and is given back, unless it is
+        older than CHARGE_SURE_S (the job may have been pruned: dropped, logged). The job ids given back."""
+        with self.lock:
+            d, given = self._today(), []
+            charges = d.setdefault("charges", {})
+            for job_id in sorted(pending & set(charges)):
+                charge = charges.pop(job_id)
+                charge = charge if isinstance(charge, dict) else {}     # damaged: too old to tell, below
+                if job_id in committed:
+                    continue
+                if self.clock() - float(charge.get("at") or 0) >= CHARGE_SURE_S:
+                    log.warning("trial build charge %s: no job, too old to tell; not given back", job_id)
+                elif job_id not in (d.get("refunds") or {}):
+                    self._give(d, str(charge.get("id")), str(charge.get("on")), job_id)
+                    given.append(job_id)
+            if pending:
+                self._publish(d)
+            return given
+
+    def take(self, github_id: int, job_id: str | None = None) -> str:
+        """Count one build; the day it was counted on (kept with the job, for an exact refund). `job_id`: kept as a
+        pending charge in the same write, so one whose job never reaches the jobs file is given back
+        (settle_charges; GPT review round 2: the enqueue saved the charge before the job)."""
         with self.lock:
             d, key = self._today(), str(github_id)
+            if job_id is not None:
+                d.setdefault("charges", {})[job_id] = {"id": key, "on": d["day"], "at": self.clock()}
             d["today"][key] = int(d["today"].get(key, 0)) + 1
             d["total"][key] = int(d["total"].get(key, 0)) + 1
             d["server"] = int(d.get("server", 0)) + 1
-            self._save(d)
+            self._publish(d)
             return d["day"]
+
+    def _publish(self, d: dict) -> None:
+        self._save(d)                     # raises on a failed write: self.data is left as the disk has it
+        self.data = d
 
     def _save(self, d: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

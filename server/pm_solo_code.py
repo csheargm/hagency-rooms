@@ -17,7 +17,9 @@ NEEDS_UPDATE = "{agent} needs an update first: its code is older than solo revie
 THEN_ASKED = "I've asked it to update. Once My agents shows it Up to date, say **@pm retry #{n}**."
 THEN_BY_HAND = "Update it in My agents (in your chat with Product Manager), then say **@pm retry #{n}**."
 NOT_ON = "Solo review is off here now, so I sent nothing that needs it."
+REPO_CHANGED = "This room's repo changed meanwhile, so I didn't note that for it."
 UNREADABLE = "⚠️ I couldn't read this room's settings just now, so I changed nothing. Please try again in a minute."
+OFF_MEANWHILE = "Solo review was switched off while I switched it on, so it stays off."
 
 
 class SoloCode:
@@ -54,22 +56,56 @@ class SoloCode:
         """A solo step `agent`'s code predates: it is asked to update, when its owner allows (True)."""
         return await console_auto_update.update_for_task(self, ownership.owner_id(agent), local(agent))
 
-    async def record_on(self, rid: str) -> str | None:
+    def solo_offs(self, rid: str) -> int:
+        """How many times solo review was switched off in this room since @pm started: an enable that began
+        before an off (its 👍 already taken) never writes on after it (GPT review round 2; write_solo)."""
+        return self.__dict__.setdefault("_solo_offs", {}).get(rid, 0)
+
+    def note_solo_off(self, rid: str) -> None:
+        self.__dict__.setdefault("_solo_offs", {})[rid] = self.solo_offs(rid) + 1
+
+    async def record_on(self, rid: str, repo: str | None = None, confirm: bool = False, binding: str | None = None,
+                        offs: int | None = None) -> str | None:
         """Before an agent re-checks the switch: on, written out for the room's repo (older agent code reads only
         that). None only when it is on and recorded for that repo; else the line to say (GPT review: never a
-        step sent while off). Off is never written as on."""
+        step sent while off). Off is never written as on, except by confirm: a moderator switched it on for
+        `repo` just now, so on and the repo go in one write. repo: only while that is still the room's repo,
+        checked again under the binding lock (nightly review: a rebind meanwhile never switched on the new one);
+        binding: only while that very binding event is the room's (A → B → A is a new one); offs: solo_offs when
+        the enable began, so an off since then wins (both checked again under the lock: write_solo)."""
         try:
             state = await solo_review.read(self.client, rid, strict=True)
         except room_state.StateUnreadable:
             return UNREADABLE
         bound = state["bound"]
-        if not solo_review.live(state, bound):
+        if repo and bound != repo or binding and state["binding_id"] != binding:
+            return REPO_CHANGED
+        if offs is not None and self.solo_offs(rid) != offs:   # GPT review round 4: also before the early return
+            return OFF_MEANWHILE
+        if not confirm and not solo_review.live(state, bound):
             return NOT_ON
-        if state["repo"] == bound:
+        if state["repo"] == bound and not confirm:
             return None                       # already explicit for this repo
         await self.drop_other_repo(rid, state, bound)   # another repo's GitHub part never carries over
-        err, before = await self.write_solo(rid, None, repo=bound, for_repo=bound)
-        return err or (None if before["on"] else NOT_ON)   # switched off meanwhile: kept off, nothing sent
+        err, before = await self.write_solo(rid, True if confirm else None, repo=bound, for_repo=bound,
+                                            for_binding=binding, offs=offs)
+        return err or (None if confirm or before["on"] else NOT_ON)   # switched off meanwhile: kept off, nothing sent
+
+    async def add_consent(self, rid: str, repo: str, binding: str | None, offs: int | None) -> tuple[str | None, object]:
+        """Before the bypass task goes out: record_on, then ONE read after it, giving the switch's own event id the
+        👍 now stands for (solo_review.add_allowed: the agent refuses once it is another event, e.g. an off and on
+        again after the task went out; GPT review round 4). (the line to say, None) or (None, that id)."""
+        if err := await self.record_on(rid, repo, binding=binding, offs=offs):
+            return err, None
+        try:
+            state = await solo_review.read(self.client, rid, strict=True)
+        except room_state.StateUnreadable:
+            return UNREADABLE, None
+        if state["bound"] != repo or binding and state["binding_id"] != binding:
+            return REPO_CHANGED, None
+        if not solo_review.live(state, repo) or offs is not None and self.solo_offs(rid) != offs:
+            return OFF_MEANWHILE, None
+        return None, state[solo_review.SOLO_ID]
 
     async def review_again(self, room_id: str, key: str, item: dict, why: str) -> None:
         """A fresh review by the item's reviewer (after fixes, or the PR moved); a solo one only to code that does

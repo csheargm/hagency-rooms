@@ -12,6 +12,7 @@ lease (closing trial PRs, deleting trial branches, resetting the default branch 
 Never logged or put in an error: the private key, the JWT, a token.
 """
 import asyncio
+import gzip
 import io
 import logging
 import re
@@ -19,6 +20,7 @@ import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 from common import github
 from common import github_app
@@ -33,6 +35,8 @@ MAX_TARBALL = 50 * 1024 * 1024
 MAX_FILE = 5 * 1024 * 1024
 MAX_MEMBERS = 5000
 MAX_EXPANDED = 100 * 1024 * 1024       # the whole tree, unpacked (GPT review: members alone weren't bounded)
+HEADER_ALLOWANCE = 4096                # per member: its tar header, any long-name header, padding
+MAX_STREAM = MAX_EXPANDED + MAX_MEMBERS * HEADER_ALLOWANCE   # bytes ever decompressed (nightly review)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TARBALL_HOSTS = ("codeload.github.com",)
 # (method, path under /repos/<repo>) a token may write; bodies are checked too (check_write)
@@ -63,17 +67,38 @@ def check_write(method: str, sub: str, body: dict | None) -> None:
         raise TrialGitHubError("a trial review is a comment, never an approval")
 
 
+class _CappedStream:
+    """The gunzipped tarball, read on demand, refused once past `cap` bytes: a gzip bomb stops at the cap,
+    never decompressed whole (nightly review: the members were all parsed before any limit applied)."""
+    def __init__(self, data: bytes, cap: int) -> None:
+        self.raw, self.cap, self.seen = gzip.GzipFile(fileobj=io.BytesIO(data)), cap, 0
+
+    def read(self, n: int = -1) -> bytes:
+        want = self.cap + 1 - self.seen
+        chunk = self.raw.read(want if n is None or n < 0 else min(n, want))
+        self.seen += len(chunk)
+        if self.seen > self.cap:
+            raise TrialGitHubError("the demo repo is too big to build on")
+        return chunk
+
+
+def _members(tar: tarfile.TarFile):
+    """Each member as it is read, refused past MAX_MEMBERS (the count is checked while iterating)."""
+    for n, m in enumerate(tar, 1):
+        if n > MAX_MEMBERS:
+            raise TrialGitHubError("the demo repo has too many files")
+        yield m
+
+
 def unpack(data: bytes) -> dict:
     """GitHub's tarball → {path: (mode, bytes)}, without the top folder. Symlinks and submodules keep
-    their mode ("120000"), with no content, so the patch can refuse touching them (trial_patch.py)."""
+    their mode ("120000"), with no content, so the patch can refuse touching them (trial_patch.py).
+    Streamed: at most MAX_STREAM bytes are ever decompressed and MAX_MEMBERS members looked at."""
     out: dict = {}
     total = 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-            members = tar.getmembers()
-            if len(members) > MAX_MEMBERS:
-                raise TrialGitHubError("the demo repo has too many files")
-            for m in members:
+        with tarfile.open(fileobj=_CappedStream(data, MAX_STREAM), mode="r|") as tar:
+            for m in _members(tar):
                 path = m.name.split("/", 1)[1] if "/" in m.name else ""
                 if not path or m.isdir():
                     continue
@@ -84,7 +109,7 @@ def unpack(data: bytes) -> dict:
                 else:
                     total += m.size
                     out[path] = ("100755" if m.mode & 0o111 else "100644", tar.extractfile(m).read())
-    except (tarfile.TarError, OSError, EOFError):
+    except (tarfile.TarError, OSError, EOFError, zlib.error):
         raise TrialGitHubError("the demo repo's tarball wasn't readable") from None
     return out
 
@@ -123,12 +148,17 @@ class TrialGitHub:
             raise TrialGitHubError("not one of the trial demo repos")
         return repo
 
-    async def token(self, repo: str, write: bool = False) -> str:
-        """A fresh token for `repo` alone, with READ or WRITE permissions; revoke() it when done."""
+    async def installation(self, repo: str) -> int:
+        """The App's installation id on `repo`, or TrialGitHubError: it can't reach that repo. No token minted."""
         status, data = await self.call("GET", f"/repos/{self._repo(repo)}/installation", self._jwt())
         if status != 200 or not isinstance(data, dict) or not isinstance(data.get("id"), int):
             raise TrialGitHubError(f"the Trial Builder App isn't installed on {repo} ({status})")
-        status, data = await self.call("POST", f"/app/installations/{data['id']}/access_tokens", self._jwt(),
+        return data["id"]
+
+    async def token(self, repo: str, write: bool = False) -> str:
+        """A fresh token for `repo` alone, with READ or WRITE permissions; revoke() it when done."""
+        installation = await self.installation(repo)
+        status, data = await self.call("POST", f"/app/installations/{installation}/access_tokens", self._jwt(),
                                        {"repositories": [repo.split("/", 1)[1]], "permissions": WRITE if write else READ})
         if status != 201 or not isinstance(data, dict) or not isinstance(data.get("token"), str):
             raise TrialGitHubError(f"GitHub gave no token for {repo} ({status})")

@@ -215,10 +215,6 @@ class EnvUpgrade(unittest.TestCase):
         self.assertIn("secrets/", (Path(__file__).parent / ".gitignore").read_text())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CaddyPicksUpNewRoutes(unittest.TestCase):
     """Seen live: after a deploy Caddy kept the old Caddyfile (a single-file bind mount keeps the old
     inode when git replaces the file), so /connect/start was 404 until Caddy was restarted."""
@@ -228,3 +224,7 @@ class CaddyPicksUpNewRoutes(unittest.TestCase):
         self.assertIn("sha256sum /etc/caddy/Caddyfile", script)
         self.assertIn("--force-recreate caddy", script)
         self.assertLess(script.index("--force-recreate caddy"), script.index("caddy reload --config"))
+
+
+if __name__ == "__main__":
+    unittest.main()

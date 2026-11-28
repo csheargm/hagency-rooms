@@ -2,11 +2,20 @@
 (github.LEVEL_EVENT). @pm writes them after its own checks (pm_settings.py), and they count only
 if @pm wrote them (binding_in).
 """
+import asyncio
+
 from nio import AsyncClient, MatrixRoom, RoomGetStateResponse
 
 from common import github
 
 MODERATOR_LEVEL = 50
+BINDING_LOCK = "_binding_lock"
+
+
+def binding_lock(owner: object) -> asyncio.Lock:
+    """The one lock @pm holds for every write of a room's binding (pm_settings.write_level, pm_unbind) and of its
+    solo review switch (pm_solo.write_solo): a rebind can't land between the switch's read and its write."""
+    return owner.__dict__.setdefault(BINDING_LOCK, asyncio.Lock())
 
 
 def pm_id(client: AsyncClient) -> str:
@@ -18,10 +27,16 @@ def binding_in(events: list, pm: str) -> dict:
     """The room's LEVEL_EVENT content, only if @pm wrote it: @pm writes it after its own checks
     (moderator, allowed repo, the requester's agent can write there). A room's creator controls its
     power levels, so the server's own check alone would let anyone they choose write it by hand."""
+    ev = binding_event(events, pm)
+    return (ev.get("content") if isinstance(ev.get("content"), dict) else {}) if ev else {}
+
+
+def binding_event(events: list, pm: str) -> dict | None:
+    """The room's LEVEL_EVENT itself, only if @pm wrote it (binding_in)."""
     for ev in events:
         if ev.get("type") == github.LEVEL_EVENT and ev.get("state_key") == "" and ev.get("sender") == pm:
-            return ev.get("content") if isinstance(ev.get("content"), dict) else {}
-    return {}
+            return ev
+    return None
 
 
 class StateUnreadable(RuntimeError):
@@ -76,6 +91,19 @@ def unbound() -> dict:
 async def repo_of(client: AsyncClient, room_id: str) -> str | None:
     """The repo this room works on (one room, one repo), or None if nobody has set one."""
     return repo_in(await read_binding(client, room_id))
+
+
+async def binding_ref(client: AsyncClient, room_id: str) -> tuple[str | None, str | None]:
+    """(repo, the binding event's id) from ONE strict read. Every write of the binding is a new event, so the id
+    tells a binding from an earlier one to the same repo (A → B → A). Raises StateUnreadable."""
+    r = await client.room_get_state(room_id)
+    if not isinstance(r, RoomGetStateResponse):
+        raise StateUnreadable(f"couldn't read {room_id}'s state: {r}")
+    ev = binding_event(r.events, pm_id(client)) or {}
+    repo, event_id = repo_in(ev.get("content") or {}), ev.get("event_id")
+    if repo and not event_id:            # A → B → A would look unchanged: not a binding we can tell apart (GPT review)
+        raise StateUnreadable(f"{room_id}'s binding to {repo} has no event id")
+    return repo, event_id
 
 
 async def binding_of(client: AsyncClient, room_id: str, strict: bool = False) -> tuple[str | None, bool]:

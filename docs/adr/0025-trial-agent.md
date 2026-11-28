@@ -96,7 +96,21 @@ Amended 2026-11-27 (owner): **anyone** may use it, now called the **Server agent
   in the Ollama account. A high token estimate (1 token per 2 characters, plus the longest reply allowed) is reserved before each call and
   replaced by Ollama's count after; a call whose estimate doesn't fit isn't made.
 - Answers run as their own tasks (at most 6 waiting), so Matrix sync never waits on the model; the visitor's
-  membership (and the room's repo, for a PR) is checked again before a PR is read and before posting.
+  membership and the room's binding are checked again before a PR is read and before posting.
+  Each turn is asked under one binding: the repo and the id of @pm's binding event, read once when the question
+  is taken, before it waits for the model slot (`server/trial_binding.py`), and read again after the wait (before
+  GitHub or the model), after a PR's diff is read and before posting; any difference drops the turn, uncounted
+  (GPT review: a question taken under A could wait through a rebind to B and read B's PR). A bound repo whose
+  binding event has no id is treated as unreadable, since A → B → A could not be told apart. Every rebind is a new event, so A → B → A counts as a change. A visitor's
+  remembered turns in a room are dropped as soon as a question meets another binding, and an answer (with a PR's
+  diff or only earlier turns) is neither posted nor remembered once its binding no longer holds (GPT review). A
+  binding that can't be read sends no earlier turns and keeps nothing. Any @pm write of the binding counts,
+  including a loop-level change, so such a change also drops the turns: deliberately conservative. Residual: each
+  check and the action after it are separate calls, so a rebind landing between them is not seen: between the
+  post-wait check and the PR read (that PR is then read from the old repo; the next check drops the turn), between
+  the last check and the model call (the model is asked, the answer is still checked before posting), and between
+  the check before posting and the post itself, which can still let that one answer through; those turns stay in
+  the room's own timeline either way.
 - The operator sets `OLLAMA_API_KEY` in `deploy/.env` to turn it on (the other settings have defaults).
 - Messages sent to it while @pm restarts are not answered (it starts from "now"; invites are still checked).
 - A visitor who has the PR's room is assumed to be allowed to read its repo, as with @pm's status board.

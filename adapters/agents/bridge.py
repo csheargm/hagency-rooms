@@ -14,7 +14,7 @@ import markdown
 from nio import (AsyncClient, InviteMemberEvent, LoginResponse, MatrixRoom, MegolmEvent, ReactionEvent, RoomMessage,
                  RoomMessageAudio, RoomMessageText)
 
-from adapters.agents import agents, bridge_followup, room_context, tasks, workdirs
+from adapters.agents import agents, bridge_followup, bridge_typing, room_context, tasks, workdirs
 from adapters.agents.agent_stop import BridgeStop
 from adapters.agents.agent_update import BridgeUpdate
 from adapters.agents.bridge_custom import BridgeCustom
@@ -146,7 +146,7 @@ class Bridge(BridgeVoice, BridgeCustom, bridge_followup.BridgeFollowUp, BridgeSt
         try:
             async with self.turns:
                 kind = task.get("kind")
-                room_repo = await room_state.repo_of(self.client, room_id)
+                room_repo = await solo_review.task_repo(self.client, room_id, task)   # None: rebound since the 👍
                 if kind != "card" and (not room_repo or task.get("repo") != room_repo):   # the room's bound repo (a card needs none)
                     result = {"kind": kind, "issue": task.get("issue"), "task_id": task.get("task_id"),
                               "error": "wrong repo", "line": f"{kind} refused: the task isn't for this room's repo"}
@@ -158,13 +158,13 @@ class Bridge(BridgeVoice, BridgeCustom, bridge_followup.BridgeFollowUp, BridgeSt
                     result = {"kind": kind, "issue": task.get("issue"), "task_id": task.get("task_id"),
                               "error": "solo review is off in this room", "line": f"{kind} refused: solo review is off here"}
                 else:
-                    if kind == "merge" and any(task.get(f) is True for f in ("admin", "solo")):   # ADR 0023: again, at the merge
-                        task = {**task, "_still": lambda: solo_review.still_allowed(self.client, room_id, task["repo"])}
+                    if still := solo_review.recheck(self.client, room_id, task):   # ADR 0023: again, right before GitHub
+                        task = {**task, "_still": still}                            # changes (a merge, the bypass)
                     base = ROOT / "rooms" / self.owner / "work" / (room_context.repo_dir(room_repo) if room_repo else "no-repo")
                     result = await tasks.handle(f"{self.owner}-agent", self.backend, base, task)
         finally:
             typing.cancel()
-            await self.client.room_typing(room_id, False)
+            await bridge_typing.typing_off(self.client, room_id)
         await self.send(room_id, result["line"], extra={github.RESULT_KEY: result}, source=github.linkify(result["line"], task.get("repo")))
 
     async def answer_locked(self, room: MatrixRoom, event: RoomMessageText, line: str, follow_up: str | None = None) -> None:
@@ -209,7 +209,7 @@ class Bridge(BridgeVoice, BridgeCustom, bridge_followup.BridgeFollowUp, BridgeSt
             reply = bridge_followup.NO_REPLY if follow_up else f"⚠️ {self.owner_name}'s agent ({self.backend}) failed: {room_safe(secret_safe(e))}"
         finally:
             typing.cancel()
-            await self.client.room_typing(room.room_id, False)
+            await bridge_typing.typing_off(self.client, room.room_id)
         if follow_up and bridge_followup.silent(reply):
             return                            # not an answer to my question: nothing is posted
         sent = await self.send(room.room_id, secret_safe(reply, self.client.access_token)[:MAX_REPLY_CHARS], reply_to=event)

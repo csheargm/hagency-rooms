@@ -6,14 +6,14 @@
      the tool loop (trial_tools.py), then the changed files read back; the sandbox is killed.
   3. The patch built and checked on our side (trial_patch.py).
   4. A fresh TEST sandbox with no network: the pristine copy plus the patch, the template's fixed test
-     command. Its exit code is the verdict; nothing the build sandbox said counts. An empty diff, a
-     timeout, or tests that fail or can't run: the build FAILED (R14), and nothing is opened.
+     command under our harness; the verdict is its signed per-test results (trial_verdict.py), never an exit
+     code or report the patched code could write; nothing the build sandbox said counts. An empty diff, a
+     timeout, or tests that fail, go missing or can't run: the build FAILED (R14), and nothing is opened.
   5. A write token for that repo alone: trial/<issue>-<job> branch, the PR (labelled "written by AI in
      a sandbox"), the reviewer's COMMENT; revoked. A person merges.
 Outcomes are plain data for @pm's fixed message templates (pm_build.py); failures carry a WHY key.
 """
 import logging
-import re
 import shlex
 import time
 from dataclasses import dataclass
@@ -30,10 +30,11 @@ from server import trial_patch
 from server import trial_pool
 from server import trial_review
 from server import trial_tools
+from server import trial_verdict
 
 log = logging.getLogger("trial-build")
 NO_REVIEW = "(the AI self-check couldn't be posted on GitHub; please read the change yourself)"
-WHY = {"no_repo": "every demo repo is in use just now", "no_issue": "the demo repo has no open issue to work on",
+WHY = {"no_repo": "every demo repo is in use just now", "no_issue": "no demo repo has an open issue to work on just now",
        "github": "GitHub couldn't be reached, or refused", "sandbox": "the sandbox couldn't be used",
        "unsafe": "the sandbox's safety check failed, so it was stopped", "patch": "the change was refused",
        "time": "it ran out of time", "steps": "it used all its steps without finishing",
@@ -43,12 +44,7 @@ WHY = {"no_repo": "every demo repo is in use just now", "no_issue": "the demo re
        "restart": "the server restarted during the build", "off": "trial builds were switched off",
        "paused": "builds are paused for now (today's sandbox time or the AI budget is used up)"}
 # Failures that were the server's doing, not the build's: the visitor's build is given back (independent review).
-REFUNDED = {"budget", "no_repo", "paused", "off", "restart", "sandbox", "unsafe", "github", "model", "error"}
-NO_TESTS = 5                     # pytest: nothing was collected, so nothing was tested
-REPORT = "/tmp/hagency-junit.xml"  # the test run's JUnit report, outside the repo
-MAX_REPORT = 200_000
-SUITE_RE = re.compile(r"<testsuite\b[^>]*>")
-ATTR_RE = re.compile(r'\b(tests|failures|errors|skipped)="(\d{1,7})"')
+REFUNDED = {"budget", "no_repo", "no_issue", "paused", "off", "restart", "sandbox", "unsafe", "github", "model", "error"}
 
 
 class Failed(RuntimeError):
@@ -149,34 +145,22 @@ def patched(pristine: dict, patch: list) -> dict:
     return files
 
 
-def report_counts(xml: str) -> tuple[int, int] | None:
-    """(passed, failed or errored) from pytest's JUnit report, or None when it isn't one."""
-    m = SUITE_RE.search(xml)
-    if not m:
-        return None
-    n = {k: int(v) for k, v in ATTR_RE.findall(m.group(0))}
-    if not {"tests", "failures", "errors"} <= set(n):
-        return None
-    bad = n.get("failures", 0) + n.get("errors", 0)
-    return n["tests"] - bad - n.get("skipped", 0), bad
-
-
 async def run_tests(d: Deps, job_id: str, pristine: dict, patch: list) -> None:
-    """The template's fixed command in a no-network sandbox: it must exit 0 AND its report must show at least
-    one test that passed and none that failed (R14: a run with nothing tested is not a pass; GPT review)."""
+    """The template's fixed command in a no-network sandbox, under our harness: every test the template defines
+    must be reported passed, in the one line signed with this run's key (trial_verdict.py; R14, nightly review)."""
+    run = trial_verdict.Run(trial_verdict.expected_tests(pristine))
+    limit_s = config.number("TRIAL_TEST_S")
+
     async def work(box):
-        await upload(box, patched(pristine, patch))
-        ran = await box.run_capped(f"{config.test_command()} --junitxml={REPORT}", 4096, timeout=config.number("TRIAL_TEST_S"))
-        return ran, await box.read_capped(REPORT, MAX_REPORT)
+        await upload(box, {**patched(pristine, patch), run.key_file: ("100644", run.key)})
+        return await box.run_capped(run.command(config.test_command(), limit_s), trial_verdict.MAX_VERDICT,
+                                    timeout=limit_s + trial_verdict.MARGIN_S)
     try:
-        ran, report = await in_sandbox(d, job_id, sandbox.TEST, work)
+        ran = await in_sandbox(d, job_id, sandbox.TEST, work)
     except TimeoutError:
         raise Failed("tests_unrun") from None
-    counts = report_counts(report.decode("utf-8", "replace")) if report is not None else None
-    if ran.exit_code == NO_TESTS or ran.exit_code >= 126 or counts is None or counts == (0, 0):
-        raise Failed("tests_unrun")                # nothing collected, the command isn't there, or no report
-    if ran.exit_code != 0 or counts[1] or counts[0] <= 0:
-        raise Failed("tests_failed")
+    if why := trial_verdict.judge(trial_verdict.parse(ran.stdout, run), run.expected):
+        raise Failed(why)
 
 
 def review_ask(d: Deps):
@@ -185,10 +169,11 @@ def review_ask(d: Deps):
         if await d.budget.stopped():              # paused or used up: no review call (independent review)
             raise trial_model.TrialModelError("trial builds' AI budget is paused")
         reserved = trial_model.high_estimate(chat, trial_limits.number("TRIAL_MAX_TOKENS"))
-        if not d.budget.reserve(reserved):
+        if not (in_month := d.budget.reserve(reserved)):   # settled in the month reserved in (GPT review)
             raise trial_model.TrialModelError("the trial budget is used up")
         try:
-            return await trial_model.ask(chat, count=lambda used: d.budget.settle(reserved, used), model=trial_build_model.model())
+            return await trial_model.ask(chat, count=lambda used: d.budget.settle(reserved, used, in_month),
+                                         model=trial_build_model.model())
         except trial_model.TrialLimited as e:     # 429/402: pause, as for a build call (it was swallowed)
             d.budget.pause(e.retry_after or 900, f"Ollama answered {e.status} to a review")
             raise
@@ -199,7 +184,7 @@ async def publish(d: Deps, job_id: str, repo: str, base: tuple, issue: dict, pat
     title = f"Trial build: fix #{issue['number']}"
     body = (f"Written by AI in a sandbox (a Hagency trial build, job {job_id}), for #{issue['number']}.\n\n"
             f"{inert(summary, 2000) or '(no summary)'}\n\nA person reviews and merges this; the trial never merges.")
-    review = await trial_review.comment(issue, patch, "passed", d.slot, review_ask(d))
+    review = await trial_review.comment(issue, patch, trial_verdict.VISITOR_NOTE, d.slot, review_ask(d))
     token = await d.gh.token(repo, write=True)
     try:
         number = await d.gh.open_pr(token, repo, base, f"{trial_github.BRANCH_PREFIX}{issue['number']}-{job_id}", patch, title, body)
@@ -224,19 +209,37 @@ async def finish_pr(d: Deps, token: str, repo: str, number: int, review: str) ->
 
 
 async def read_repo(d: Deps, job_id: str, github_id: int) -> tuple[str, tuple, dict, dict]:
-    repo = await d.pool.lease(d.gh, github_id)
-    try:
-        token = await d.gh.token(repo)
+    """The leased repo and its work. One with no seeded issue is passed over for the next free one in this same
+    request (GPT review: an empty first repo starved the pool); none with work left: "no_issue", given back."""
+    found_empty = False
+    for _ in d.pool.repos:                        # each repo is tried at most once: an empty one is skipped next
         try:
-            base = await d.gh.base(token, repo)
-            issue = pick(await d.gh.seeded_issues(token, repo), job_id)
-            pristine = await d.gh.tarball(token, repo, base[1])
-        finally:
-            await d.gh.revoke(token)
-    except trial_github.github.GitHubError:
-        d.pool.release(repo)                      # a repo GitHub refuses isn't theirs to keep: the next try
-        raise                                     # leases another (GPT review)
-    return repo, base, issue, pristine
+            repo = await d.pool.lease(d.gh, github_id)
+        except trial_pool.NoRepoFree:
+            if found_empty:
+                raise Failed("no_issue") from None
+            raise
+        try:
+            return (repo, *await read_work(d, job_id, repo))
+        except Failed:
+            d.pool.emptied(repo)                  # no seeded issue (nightly review): skipped a while (released
+            d.pool_seen, found_empty = None, True   # unless it holds a PR); the next heartbeat no longer counts it
+        except trial_github.github.GitHubError:
+            d.pool.emptied(repo)                  # as above, so the next build tries another (GPT review rounds 1, 3, 4)
+            d.pool_seen = None
+            raise
+    raise Failed("no_issue")
+
+
+async def read_work(d: Deps, job_id: str, repo: str) -> tuple[tuple, dict, dict]:
+    """(base, the issue picked, the pristine files) of `repo`; Failed("no_issue") when it has no seeded issue."""
+    token = await d.gh.token(repo)
+    try:
+        base = await d.gh.base(token, repo)
+        issue = pick(await d.gh.seeded_issues(token, repo), job_id)
+        return base, issue, await d.gh.tarball(token, repo, base[1])
+    finally:
+        await d.gh.revoke(token)
 
 
 async def build(d: Deps, job_id: str, job: dict) -> tuple[str, dict]:

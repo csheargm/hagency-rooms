@@ -68,7 +68,8 @@ class HappyPath(BuildBase):
         self.assertTrue(all(b.killed for b in boxes.boxes))
         test_box = boxes.boxes[1]
         self.assertEqual(test_box.files["src/calc.py"], kit.FIXED.encode())   # the pristine copy plus the patch
-        self.assertIn(f"{trial_build_config.test_command()} --junitxml={trial_build.REPORT}", test_box.ran)   # the fixed command
+        self.assertEqual([kit.harness_args(c)["cmd"] for c in test_box.ran if kit.harness_args(c)],
+                         [trial_build_config.test_command()])              # the fixed command, under the harness
         self.assertTrue(all(sandbox.PROBE_CMD in b.ran for b in boxes.boxes))   # egress probed first, both times
 
     def test_the_model_never_sees_a_credential_and_tool_output_is_capped(self):

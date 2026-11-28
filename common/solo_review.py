@@ -13,6 +13,8 @@ from common import room_state
 
 SOLO_EVENT = "xyz.hagencylabs.solo_review"
 TASK_KIND = "solo_ruleset"     # @pm → the room owner's agent: let repo admins merge past GitHub's review rule
+SOLO_ID = "solo_event"         # the switch's event id the bypass 👍 was taken under (read; an add task names it)
+UNSURE = "unsure"              # its answer: rulesets whose bypass write may have landed (recorded as added)
 # GitHub's "Repository admin" role (actor_id 5), allowed past a ruleset only when merging a pull request.
 ADMIN_BYPASS = {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request"}
 NO_BYPASS = "GitHub's review rule doesn't let this account merge past it"   # in a failed merge's error
@@ -71,15 +73,23 @@ def bypass_ok(state: dict, repo: str | None) -> bool:
 
 
 async def read(client: AsyncClient, room_id: str, strict: bool = False) -> dict:
-    """This room's solo review state now, with "bound": the room's repo from the same read. Unreadable: off (fail
+    """This room's solo review state now, with "bound": the room's repo from the same read ("level": its mode), and "binding_id": that
+    binding's event id (every rebind is a new event, so A → B → A tells the two A's apart). Unreadable: off (fail
     closed), or with strict, room_state.StateUnreadable (never the base of a write: review)."""
     r = await client.room_get_state(room_id)
-    if not isinstance(r, RoomGetStateResponse):
+    if not isinstance(r, RoomGetStateResponse) or not r.events:   # round 9: a room always has state; none is unread
         if strict:
             raise room_state.StateUnreadable(f"couldn't read {room_id}'s state: {r}")
-        return {**content(False), "bound": None}
-    pm = room_state.pm_id(client)
-    return {**state_in(r.events, pm), "bound": room_state.repo_in(room_state.binding_in(r.events, pm))}
+        return {**content(False), "bound": None, "binding_id": None, "level": "off"}
+    pm, binding = room_state.pm_id(client), room_state.binding_in(r.events, room_state.pm_id(client))
+    return {**state_in(r.events, pm), "bound": room_state.repo_in(binding), "level": room_state.level_of(binding),
+            "binding_id": (room_state.binding_event(r.events, pm) or {}).get("event_id"), SOLO_ID: _solo_id(r.events)}
+
+
+def _solo_id(events: list) -> str | None:
+    """The switch's own event id: every write is a new event, so an off and on again tells two "on"s apart."""
+    ev = next((e for e in events if isinstance(e, dict) and e.get("type") == SOLO_EVENT and e.get("state_key") == ""), {})
+    return ev.get("event_id")
 
 
 async def enabled(client: AsyncClient, room_id: str) -> bool:
@@ -89,9 +99,43 @@ async def enabled(client: AsyncClient, room_id: str) -> bool:
 
 async def still_allowed(client: AsyncClient, room_id: str, repo: str | None) -> bool:
     """An admin merge into `repo` may still go ahead: the room is Autonomous, solo review is on, and `repo` is the
-    room's repo, read now (review: never into another repo)."""
+    room's repo, all from ONE read now (review: never into another repo; GPT review round 3: two reads let a
+    switch land between them)."""
     state = await read(client, room_id)
-    return live(state, state["bound"]) and state["bound"] == repo and await room_state.level(client, room_id) == "autonomous"
+    return live(state, state["bound"]) and state["bound"] == repo and state["level"] == "autonomous"
+
+
+async def add_allowed(client: AsyncClient, room_id: str, task: dict) -> bool:
+    """Adding the bypass may still go ahead, from ONE read right before the write (GPT review round 4): solo review on
+    for the task's repo, under the very binding and the very switch event the 👍 was taken under (an off and on
+    again, or A → B → A, since then is another event: a new 👍 is needed). A task without them: never. An unreadable
+    room raises StateUnreadable (round 8: read as "off", it looked like a switch and the batch went on)."""
+    state = await read(client, room_id, strict=True)
+    return (live(state, state["bound"]) and state["bound"] == task.get("repo") and bool(task.get("binding"))
+            and state["binding_id"] == task["binding"] and SOLO_ID in task and state[SOLO_ID] == task[SOLO_ID])
+
+
+def recheck(client: AsyncClient, room_id: str, task: dict):
+    """The agent adapter's last look at the room before a solo GitHub change (ADR 0023), or None: an admin merge
+    (still_allowed) or adding the bypass (add_allowed)."""
+    if task.get("kind") == "merge" and any(task.get(f) is True for f in ("admin", "solo")):
+        return lambda: still_allowed(client, room_id, task.get("repo"))
+    if task.get("kind") == TASK_KIND and task.get("on") is True:
+        return lambda: add_allowed(client, room_id, task)
+    return None
+
+
+async def task_repo(client: AsyncClient, room_id: str, task: dict) -> str | None:
+    """The room's repo for the agent's check before it runs a task (None: refused as the wrong repo). A task that
+    names the binding event its 👍 was given under gets it only while that very binding is the room's (GPT review
+    round 3: A → B → A during dispatch); one without (a removal, other steps, an older @pm): by repo, as before."""
+    if not task.get("binding"):
+        return await room_state.repo_of(client, room_id)
+    try:
+        repo, binding = await room_state.binding_ref(client, room_id)
+    except room_state.StateUnreadable:
+        return None                           # fail closed: refused, and the agent's answer says so; never blind
+    return repo if binding == task["binding"] else None
 
 
 PASSED = ("SUCCESS", "NEUTRAL", "SKIPPED")
