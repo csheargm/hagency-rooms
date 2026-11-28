@@ -101,13 +101,18 @@ ROOM_UNREAD = "couldn't read the room right before the change ({why}), so I chan
 ROOM_RECHECK_S = 30          # round 6: nio retries timeouts and rate limits without end; a stalled read is a refusal
 
 
+class RoomUnread(ValueError):   # round 7: the room can't be read, so no later ruleset is tried either
+    pass
+
+
 async def _room_allows(still) -> bool:
-    """still() (None: True), with a Matrix read error turned into ValueError (GPT review round 5): ruleset() then
-    refuses just this ruleset, and the ones already changed are still reported, so @pm can take them out again."""
+    """still() (None: True), with a Matrix read error turned into RoomUnread (GPT review rounds 5, 7; a garbled
+    response is UnicodeDecodeError, a ValueError): ruleset() stops there and reports the ones already changed, so
+    @pm can take them out again, without waiting out the deadline once per remaining ruleset."""
     try:
         return not callable(still) or await asyncio.wait_for(still(), ROOM_RECHECK_S)
-    except MATRIX_ERRORS as e:
-        raise ValueError(ROOM_UNREAD.format(why=str(e)[:120] or type(e).__name__)) from e
+    except (*MATRIX_ERRORS, UnicodeDecodeError) as e:
+        raise RoomUnread(ROOM_UNREAD.format(why=str(e)[:120] or type(e).__name__)) from e
 
 
 async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
@@ -131,6 +136,8 @@ async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
         except (ValueError, GitHubError) as e:
             done[UNSURE] += [rid] if isinstance(e, Unsure) else []   # reported, never raised away
             errors.append(str(e)[:300])
+            if isinstance(e, RoomUnread):
+                break
     if errors and not any(done.values()):
         raise ValueError("; ".join(dict.fromkeys(errors)))
     if errors:

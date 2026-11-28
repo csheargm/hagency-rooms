@@ -4,6 +4,8 @@
 (solo_github.classic_protection); a 200 must look like a real protection object, or a person merges.
 Schema: https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection"""
 
+import urllib.parse
+
 # The {"enabled": bool} flags GitHub returns; solo_github.CLASSIC_EXTRA reads some of them.
 FLAGS = ("enforce_admins", "required_linear_history", "allow_force_pushes", "allow_deletions", "block_creations",
          "required_conversation_resolution", "lock_branch", "allow_fork_syncing", "required_signatures")
@@ -29,6 +31,21 @@ def _status_checks_problem(req: object) -> str | None:
     return None
 
 
+API_ORIGIN = ("https", "api.github.com")
+OWNER_REPO = 3                                   # "repos", owner, repo: GitHub may answer with another case there
+
+
+def same_resource(url: str, path: str) -> bool:
+    """The body's url is exactly GitHub's API url for `path` (round 7: a suffix match let a fragment, or a branch
+    differing only in case, through). Owner and repo compare without case; the branch and the rest exactly."""
+    u = urllib.parse.urlsplit(url)
+    if (u.scheme, u.netloc) != API_ORIGIN or u.query or u.fragment:
+        return False
+    got, want = u.path.lstrip("/").split("/", OWNER_REPO), path.split("/", OWNER_REPO)
+    return (len(got) == len(want) == OWNER_REPO + 1 and [p.lower() for p in got[:-1]] == [p.lower() for p in want[:-1]]
+            and urllib.parse.unquote(got[-1]) == urllib.parse.unquote(want[-1]))   # "branches/<branch>/protection"
+
+
 def problem(prot: object, path: str = "") -> str | None:
     """What is wrong with a 200 body for classic protection, or None when it has the shape the merge gate reads.
     path: the API path asked for; the body's url must name that very resource (round 6: any string once passed)."""
@@ -36,7 +53,7 @@ def problem(prot: object, path: str = "") -> str | None:
         return "no protection url"
     if "message" in prot:                                    # an error envelope, never a protection object
         return "an error message"
-    if path and not prot["url"].lower().endswith("/" + path.lower()):
+    if path and not same_resource(prot["url"], path):
         return "a url for something else"
     if "required_status_checks" in prot and (why := _status_checks_problem(prot["required_status_checks"])):
         return why

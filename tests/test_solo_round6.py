@@ -4,7 +4,9 @@ import asyncio
 import unittest
 from unittest import mock
 
-from adapters.agents import bridge_typing, solo_github, solo_protection_shape as shape
+from adapters.agents import bridge_typing, solo_github, solo_protection_shape as shape, tasks
+from common import solo_review
+from tests.test_solo_github import REPO, FakeGitHub
 
 PATH = "repos/o/r/branches/main/protection"
 URL = f"https://api.github.com/{PATH}"
@@ -26,6 +28,38 @@ class Shape(unittest.TestCase):
                 shape.checked("o/r", body, PATH)
 
 
+    def test_the_url_must_be_exactly_this_resource(self):        # round 7
+        self.assertIsNone(shape.problem({**GOOD, "url": "https://api.github.com/repos/O/R/branches/main/protection"}, PATH))
+        for url in ("https://api.github.com/repos/o/r/branches/Main/protection",          # another branch (case)
+                    "https://evil.example/x#/repos/o/r/branches/main/protection",          # suffix in a fragment
+                    "https://api.github.com/repos/o/r/branches/main/protection?x=1",
+                    "http://api.github.com/repos/o/r/branches/main/protection",
+                    "https://api.github.com/repos/o/r/x/branches/main/protection"):
+            with self.subTest(url=url):
+                self.assertEqual(shape.problem({**GOOD, "url": url}, PATH), "a url for something else")
+
+
+class RoomUnreadStopsTheBatch(unittest.TestCase):
+    def test_a_garbled_room_read_after_one_write_stops_there_and_keeps_it(self):   # round 7
+        gh = FakeGitHub(extra_rules=[{"type": "pull_request", "ruleset_id": 43},
+                                     {"type": "pull_request", "ruleset_id": 44}])
+        gh.rulesets[44] = {**gh.rulesets[43], "id": 44}
+        calls = []
+
+        async def still():
+            calls.append(1)
+            if len(calls) > 1:
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+            return True
+        with gh.patch():
+            out = asyncio.run(tasks.handle("cx-agent", "codex", None, {"kind": solo_review.TASK_KIND, "repo": REPO,
+                                                                       "on": True, "_still": still}))
+        self.assertEqual(out["changed"], [42])
+        self.assertIn("couldn't read the room", out["error"])
+        self.assertEqual(len(calls), 2)                    # never tried the third: no deadline per remaining ruleset
+        self.assertEqual(len(gh.puts), 1)
+
+
 class StalledRecheck(unittest.TestCase):
     def test_a_room_read_that_never_returns_is_a_refusal_not_a_hang(self):
         async def never():
@@ -44,6 +78,12 @@ class TypingOff(unittest.TestCase):
             raise OSError("down")
         with self.assertLogs("agent-bridge", "WARNING"):
             self.run_off(broken)
+
+    def test_a_garbled_response_is_logged_not_raised(self):     # round 7
+        async def garbled(*a, **k):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        with self.assertLogs("agent-bridge", "WARNING"):
+            self.run_off(garbled)
 
     def test_a_stall_ends_at_the_deadline(self):
         async def stalled(*a, **k):
