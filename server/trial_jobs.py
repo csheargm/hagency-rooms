@@ -13,8 +13,8 @@ import contextlib
 import fcntl
 import json
 import os
-import secrets
 import time
+import uuid
 from pathlib import Path
 
 QUEUED, RUNNING, DONE, FAILED = "queued", "running", "done", "failed"
@@ -25,8 +25,10 @@ BUSY, ALREADY, OFF, REFUSED = "busy", "already", "off", "refused"
 
 
 class Jobs:
-    def __init__(self, folder: Path, clock=time.time) -> None:
-        self.folder, self.clock = Path(folder), clock
+    def __init__(self, folder: Path, clock=time.time, new_id=lambda: uuid.uuid4().hex) -> None:
+        """`new_id`: a job id; full-width (GPT review round 3: 32 bits could collide). Ids already on disk,
+        8 hex characters, are read as before: nothing parses an id's width."""
+        self.folder, self.clock, self.new_id = Path(folder), clock, new_id
         self.path, self.lock_path, self.beat_path = self.folder / "jobs.json", self.folder / "jobs.lock", self.folder / "worker.json"
         self.worker_lock = self.folder / "worker.lock"
 
@@ -91,7 +93,9 @@ class Jobs:
                 return ALREADY, mine, 0 if jobs[mine]["state"] == RUNNING else self._position(jobs, mine)
             if len(self._queued(jobs)) >= limit:
                 return BUSY, None, 0
-            job_id = secrets.token_hex(4)
+            job_id = self.new_id()
+            while job_id in jobs:         # never over a job kept for its history or refund (GPT review round 3)
+                job_id = self.new_id()
             jobs[job_id] = {"visitor": visitor, "github_id": github_id, "dm": dm, "state": QUEUED,
                             "created": self.clock(), "told": [QUEUED], "charged": charge(job_id) if charge else None}
             return QUEUED, job_id, self._position(jobs, job_id)

@@ -160,7 +160,14 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   over by leases (the visitor's own included) and by the heartbeat's free count for `EMPTY_RECHECK_S` (15 min; kept in the worker's memory, so a
   restart looks again), and when no repo has work the build fails as `no_issue`, which is given back (GPT review:
   one empty repo starved the pool and charged the visitor). Residual: a free count read from GitHub before a repo
-  is found empty can still admit one build, which then fails and is given back.
+  is found empty can still admit one build, which then fails and is given back. A GitHub read failure during a
+  build follows the same rule (GPT review round 3: it zeroed a lease that held an open PR, so the next visitor's
+  recycle could close it): a lease with no PR is given back; one with a PR is kept and passed over for
+  `EMPTY_RECHECK_S`, so the visitor's next build goes elsewhere meanwhile.
+- Job ids are full-width random UUIDs (`uuid4().hex`), and a new id is never one the jobs file already holds
+  (checked under its lock), so a new job never overwrites one kept for its history or refund (GPT review round 3:
+  ids were 32 bits, unchecked). Ids already on disk (8 hex characters) keep working. Residual: the refund markers
+  in the usage file are not checked; a new id meeting one is a 122-bit random collision.
 - While the AI budget is stopped or the day's sandbox time is used, the worker claims nothing, says why in its
   heartbeat (`paused`), and fails what waits as "paused"; it also publishes how many demo repos are free. @pm
   refuses before counting when builds are paused or every repo is someone else's. A build the server failed
