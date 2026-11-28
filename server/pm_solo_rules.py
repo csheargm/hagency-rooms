@@ -21,7 +21,7 @@ from common.saved_dict import SavedDict
 from server import console_auto_update
 from server import github_setup, ownership
 from server.pm_cards import cannot, local
-from server.pm_solo_code import NEEDS_UPDATE, UNREADABLE, SoloCode
+from server.pm_solo_code import NEEDS_UPDATE, REPO_CHANGED, UNREADABLE, SoloCode
 
 KEEP = object()               # write_solo: keep that field as it is
 KEEP_JOBS_S = 7 * 24 * 3600   # an unanswered ask is forgotten after this
@@ -30,7 +30,6 @@ BYPASS_QUESTION = ("To merge with only your own agents, Hagency needs to let rep
 BYPASS_MOVED = "This room's repo changed since I asked, so I changed nothing on GitHub."
 BYPASS_OFF = "Solo review is off here now, so I changed nothing on GitHub."
 NOT_MODERATOR = "Only the room owner or a maintainer can allow that, so I changed nothing on GitHub."
-REPO_CHANGED = "This room's repo changed meanwhile, so I didn't note that for it."
 NO_OWNER_AGENT = "No agent of the room owner's is here to update GitHub's review rule on {repo}. "
 NOT_WANTED = "If you don't want it anymore, take **Repository admin** out of the rule's Bypass list on GitHub."
 ASKED = "I've asked it to update. Once My agents shows it Up to date, switch Solo review {again}."
@@ -109,7 +108,7 @@ class SoloRules(SoloCode):
             if repo and on:                                                 # removal says what's left
                 await self.say(rid, BYPASS_MOVED if repo != expect else BYPASS_OFF)
             return
-        if on and agent and (err := await self.record_on(rid)):   # older agent code reads only an explicit "on"
+        if on and agent and (err := await self.record_on(rid, expect)):   # older agent code reads only an explicit "on"
             await self.say(rid, err)
             return
         if agent is None and old:             # an owner's agent is here, on code from before the task
@@ -245,7 +244,7 @@ class SoloRules(SoloCode):
         if not job or job["room"] != rid or job["agent"] != sender:
             return
         repo = job.get("repo") or "the repo"
-        changed = ids_in(result, "changed")
+        changed = ids_in(result, "changed") | (ids_in(result, solo_review.UNSURE) if job["on"] else set())
         try:
             bound = (await solo_review.read(self.client, rid, strict=True))["bound"]
         except room_state.StateUnreadable:

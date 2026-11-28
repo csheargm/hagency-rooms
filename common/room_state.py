@@ -2,11 +2,20 @@
 (github.LEVEL_EVENT). @pm writes them after its own checks (pm_settings.py), and they count only
 if @pm wrote them (binding_in).
 """
+import asyncio
+
 from nio import AsyncClient, MatrixRoom, RoomGetStateResponse
 
 from common import github
 
 MODERATOR_LEVEL = 50
+BINDING_LOCK = "_binding_lock"
+
+
+def binding_lock(owner: object) -> asyncio.Lock:
+    """The one lock @pm holds for every write of a room's binding (pm_settings.write_level, pm_unbind) and of its
+    solo review switch (pm_solo.write_solo): a rebind can't land between the switch's read and its write."""
+    return owner.__dict__.setdefault(BINDING_LOCK, asyncio.Lock())
 
 
 def pm_id(client: AsyncClient) -> str:

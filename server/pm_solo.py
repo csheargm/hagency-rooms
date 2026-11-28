@@ -12,8 +12,6 @@ ruleset requires an approval the merge goes past it as the repo's admin (solo_gi
 ruleset is never changed just because the default is on: @pm asks the room's owner/moderator once with a 👍
 first (pm_solo_rules.offer_bypass). Mixed into loop.Loop (client, say, dispatch, stop, pick_reviewer, lock, ...).
 """
-import asyncio
-
 from nio import MatrixRoom
 
 from common import github, intents, room_state, solo_review
@@ -89,22 +87,21 @@ class Solo(SoloRules):
         return await self.solo_confirmed(room, user) or "ok"
 
     async def write_solo(self, rid: str, on: bool | None, change=None, repo=KEEP, ok: bool | None = None,
-                         asked=KEEP, for_repo: str | None = None, stale: str | None = None, bound: str | None = None
+                         asked=KEEP, for_repo: str | None = None, stale: str | None = None
                          ) -> tuple[str | None, dict | None]:
-        """Read and write the switch under one lock: (an error line or None, the state before). on/ok None and
-        repo/asked KEEP keep them; an on/off given is a person's choice (no longer the default); change: recorded
-        rulesets → new ones; for_repo: written only while that is the room's repo and the record's (GPT review:
+        """Read and write the switch under the binding lock (nightly review: a rebind can't land between the two):
+        (an error line or None, the state before). on/ok None and repo/asked KEEP keep them; an on/off given is a
+        person's choice (no longer the default); change: recorded rulesets → new ones; for_repo: written only while that is the room's repo and the record's (GPT review:
         never another repo's GitHub part); stale: only while the record is still that repo's and it isn't the
-        room's repo (a drop never erases the current repo's record); bound: only while that is the room's repo, read
-        under the lock (nightly review). An unreadable room is never written (review: the fail-closed "off,
-        nothing recorded" read would erase the record)."""
-        async with self.__dict__.setdefault("_solo_lock", asyncio.Lock()):
+        room's repo (a drop never erases the current repo's record). An unreadable room is never written (review:
+        the fail-closed "off, nothing recorded" read would erase the record)."""
+        async with room_state.binding_lock(self):
             try:
                 before = await solo_review.read(self.client, rid, strict=True)
             except room_state.StateUnreadable:
                 return UNREADABLE, None
             if (for_repo and (before["bound"] != for_repo or before["repo"] not in (None, for_repo))
-                    or stale and (before["repo"] != stale or before["bound"] == stale) or bound and before["bound"] != bound):
+                    or stale and (before["repo"] != stale or before["bound"] == stale)):
                 return REPO_CHANGED, before
             added = set(before["bypass_added"])
             resp = await self.client.room_put_state(rid, solo_review.SOLO_EVENT, solo_review.content(
@@ -127,8 +124,8 @@ class Solo(SoloRules):
         rid = room.room_id
         repo = await room_state.repo_of(self.client, rid)
         err = NO_REPO_YET if not repo else REPO_MOVED if asked is not KEEP and asked != repo else \
-            (await self.write_solo(rid, True, bound=repo))[0]   # rebound meanwhile: nothing switched on
-        err = REPO_MOVED if err == REPO_CHANGED else err or await self.record_on(rid)   # for its repo (pm_solo_code)
+            await self.record_on(rid, repo, confirm=True)   # on, for that repo, in one write (pm_solo_code)
+        err = REPO_MOVED if err == REPO_CHANGED else err   # rebound meanwhile: nothing switched on
         if err:
             await self.say(rid, err)
             return err

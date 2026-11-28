@@ -139,17 +139,26 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
 
 ## Amendment 2026-11-28: nightly review of the solo merge
 
-- **A stale head is never merged past "up to date".** When a ruleset (`strict_required_status_checks_policy`)
-  or classic protection (`required_status_checks.strict`) requires the PR to be up to date with its base,
-  `admin_merge` asks GitHub's compare (`base...reviewed sha`) and refuses when `behind_by` is not 0: GitHub
-  reports `BLOCKED`, not `BEHIND`, while the review is also missing, so `mergeStateStatus` alone let it through.
-  The merge stays pinned with `--match-head-commit`. Left: the base can still move in the seconds between the
-  compare and the merge; GitHub has no "merge only if base is X" option for `gh pr merge`.
+- **A branch that must be up to date is never merged with `--admin`.** When a ruleset
+  (`strict_required_status_checks_policy`) or classic protection (`required_status_checks.strict`) requires the
+  PR to be up to date with its base, `admin_merge` refuses and the room is told a repo admin merges it on GitHub
+  (updating the branch first if it is behind). A first fix compared `base...reviewed sha` before merging, but
+  the base could still move between that compare and the merge, and GitHub has no server-side "merge only if
+  the base is X" for an admin merge (GPT review), so no client-side check closes it. Cost: on such repos solo
+  review never merges by itself. Merges stay pinned with `--match-head-commit`.
 - **The bypass list is read back after each write.** Rulesets have no ETag or conditional write, so the
   read-modify-write of `bypass_actors` can't be made atomic. Each write is read back: if a concurrent change
   undid ours, it is retried from a fresh read (`BYPASS_TRIES`), then refused plainly. Left: a change by someone
   else that lands between our read and our write (one API round trip) is overwritten and can't be detected.
-- **A 👍 binds to the repo it was asked for**, also under the write lock: a rebind between the check and the
-  write switches nothing on (`write_solo(bound=...)`).
+  A write that may have landed but couldn't be confirmed (the read back failed, or the PUT timed out rather than
+  being refused with an HTTP 4xx) is reported as `unsure` and @pm records it as added (GPT review: else it
+  stayed on GitHub with no record, a later enable said "already" and switching off had nothing to take out).
+  Switching off then takes it out; one that was never there comes back "gone". The ask itself is on disk
+  before the task goes out (`solo_jobs`), so an answer lost entirely is named at switch-off (`UNANSWERED`).
+- **A 👍 binds to the repo it was asked for.** The switch is written under the same lock as the room's binding
+  (`room_state.binding_lock`, also held by `write_level` and `write_unbound`; GPT review: two locks let a rebind
+  land between the switch's read and its write), and the confirmed repo is carried into `record_on`, which
+  writes "on" and the repo in one write only while that repo is still bound: a rebind anywhere in between
+  switches nothing on.
 - **A ruleset answer counts after its owner left the room**, from the very agent it was asked of only
   (`awaited_solo`); before, it was dropped and the bypass it added went unrecorded.
