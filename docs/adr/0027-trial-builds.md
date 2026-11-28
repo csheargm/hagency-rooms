@@ -162,8 +162,10 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
   one empty repo starved the pool and charged the visitor). Residual: a free count read from GitHub before a repo
   is found empty can still admit one build, which then fails and is given back. A GitHub read failure during a
   build follows the same rule (GPT review round 3: it zeroed a lease that held an open PR, so the next visitor's
-  recycle could close it): a lease with no PR is given back; one with a PR is kept and passed over for
-  `EMPTY_RECHECK_S`, so the visitor's next build goes elsewhere meanwhile.
+  recycle could close it): a lease with no PR is given back; one with a PR is kept; either way the repo is passed
+  over for `EMPTY_RECHECK_S`, so the next build goes elsewhere meanwhile (GPT review round 4: a released repo
+  whose read kept failing was leased again at once while a healthy one sat idle). The build that met the failure
+  still fails as `github`; it does not retry another repo in the same request.
 - Job ids are full-width random UUIDs (`uuid4().hex`), and a new id is never one the jobs file already holds
   (checked under its lock), so a new job never overwrites one kept for its history or refund (GPT review round 3:
   ids were 32 bits, unchecked). Ids already on disk (8 hex characters) keep working. Residual: the refund markers

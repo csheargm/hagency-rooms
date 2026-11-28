@@ -122,12 +122,29 @@ class EmptyRepo(unittest.TestCase):
         self.assertEqual(d.fake.pulls[pr]["state"], "open")               # never closed by a recycle
         self.assertFalse([r for r in d.fake.requests if r[0] == "DELETE" and "/git/refs/" in r[1]])   # nor its branch
 
-    def test_a_failed_read_on_a_lease_that_opened_nothing_releases_it(self):
+    def test_a_failed_read_on_a_lease_that_opened_nothing_releases_it_and_passes_it_over(self):
         d = self.two_repos()
         d.pool.state[kit.REPO] = {"template": "t", "github_id": 777, "since": self.now[0], "prs": []}
-        d.pool.unreadable(kit.REPO)
+        d.pool.emptied(kit.REPO)
         self.assertEqual(d.pool.entry(kit.REPO)["since"], 0.0)
-        self.assertTrue(d.pool.has_work(kit.REPO))                        # anyone may lease it at once
+        self.assertFalse(d.pool.has_work(kit.REPO))                       # not leased again at once (round 4)
+
+    def test_a_first_repo_whose_read_keeps_failing_never_starves_a_healthy_second(self):
+        """GPT review round 4: a failed read released the first repo with no cooldown, so every next build leased
+        it again and failed while the second repo sat idle."""
+        d = self.two_repos()
+        d.fake.issues[kit.REPO] = [dict(i) for i in d.fake.issues[SECOND]]
+        real = d.gh.seeded_issues
+
+        async def first_fails(token, repo):
+            if repo == kit.REPO:
+                raise trial_github.github.GitHubError("HTTP 502")
+            return await real(token, repo)
+        d.gh.seeded_issues = first_fails
+        self.assertEqual(self.run_one(d)["outcome"]["why"], "github")
+        again = self.run_one(d)
+        self.assertEqual(again["state"], trial_jobs.DONE, again.get("outcome"))
+        self.assertEqual(again["outcome"]["repo"], SECOND)
 
     def test_an_emptied_repo_whose_lease_opened_nothing_is_released(self):
         d = self.two_repos()
