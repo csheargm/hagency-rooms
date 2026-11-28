@@ -122,8 +122,14 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
 
 ## Consequences
 - Nothing generated runs on our VM; the worker does only HTTPS and holds at most a 50 MB tarball in memory (100 MB
-  unpacked); sandbox output is capped inside the sandbox, and changed files are read only once their sizes fit.
-- One worker at a time (a lock held for its life), so an overlapping restart can't fail a live build.
+  unpacked); the tarball is gunzipped as a stream, refused once past MAX_STREAM decompressed bytes or MAX_MEMBERS
+  members (counted while reading, never all parsed first); sandbox output is capped inside the sandbox, and changed
+  files are read only once their sizes fit.
+- One worker at a time (a lock held for its life), so an overlapping restart can't fail a live build. A worker that
+  finds the lock held exits 1, so `restart: on-failure` retries it (Docker's backoff) until the old one is gone;
+  "not configured" alone exits 0 and stays stopped.
+- A demo repo counts as free for @pm only if the Trial App's installation reaches it; a build that finds no seeded
+  issue gives its lease back at once.
 - While the AI budget is stopped or the day's sandbox time is used, the worker claims nothing, says why in its
   heartbeat (`paused`), and fails what waits as "paused"; it also publishes how many demo repos are free. @pm
   refuses before counting when builds are paused or every repo is someone else's. A build the server failed

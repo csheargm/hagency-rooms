@@ -32,6 +32,7 @@ log = logging.getLogger("trial-build")
 POLL_S = 5
 POOL_CHECK_S = 60
 BEAT_S = 30
+LOCK_HELD_EXIT = 1                 # not "not configured" (that one is 0: it stays stopped)
 
 
 def day_start(now: float) -> float:
@@ -169,10 +170,12 @@ async def main() -> int:
     # the heartbeat removed); the job stays "running" and the next start fails it plainly (GPT review)
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     try:
-        await task
+        served = await task
     except asyncio.CancelledError:
         log.info("trial-worker stopped")
-    return 0
+        return 0
+    return 0 if served else LOCK_HELD_EXIT   # another worker holds the lock: non-zero, so Compose's
+                                             # `restart: on-failure` tries again once it's gone (nightly review)
 
 
 if __name__ == "__main__":

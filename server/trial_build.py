@@ -220,9 +220,9 @@ async def read_repo(d: Deps, job_id: str, github_id: int) -> tuple[str, tuple, d
             pristine = await d.gh.tarball(token, repo, base[1])
         finally:
             await d.gh.revoke(token)
-    except trial_github.github.GitHubError:
-        d.pool.release(repo)                      # a repo GitHub refuses isn't theirs to keep: the next try
-        raise                                     # leases another (GPT review)
+    except (trial_github.github.GitHubError, Failed):
+        d.pool.release(repo)                      # a repo GitHub refuses, or with no seeded issue (nightly review),
+        raise                                     # isn't theirs to keep: the next try leases another (GPT review)
     return repo, base, issue, pristine
 
 
