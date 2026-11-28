@@ -194,6 +194,18 @@ class RealHarness(unittest.TestCase):
             self.assertEqual((self.folder / "tests/expected.txt").read_text(), "5\n")
         self.assertEqual(self.judge(forced, tests), "tests_failed")     # the test passed; tests/ changed
 
+    def test_a_subprocess_that_leaves_tests_changed_fails(self):
+        """GPT round 3: the tripwire end to end, with the change made by src/ run as a subprocess (never imported
+        into pytest): a mode left on tests/ itself, and a file planted in it."""
+        tests = {TEST_FILE: ("import subprocess, sys\n\ndef test_add():\n    out = subprocess.run([sys.executable, "
+                             "'-c', 'from src.calc import add; print(add(2, 3))'], capture_output=True, text=True)\n"
+                             "    assert out.stdout.strip() == '5'\n")}
+        self.assertIsNone(self.judge(kit.FIXED, tests))
+        root_only = "import os\nos.chmod('tests', 0o777)\n" + kit.FIXED
+        self.assertEqual(self.judge(root_only, tests), "tests_failed")
+        planted = "import os\nos.chmod('tests', 0o755)\nopen('tests/planted.py', 'w').close()\n" + kit.FIXED
+        self.assertEqual(self.judge(planted, tests), "tests_failed")
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "the /proc boundary is Linux's (the sandbox's)")
     def test_code_run_as_a_subprocess_cannot_reach_the_test_process(self):
         """The process boundary (review): a template test that runs src/ in a child, never importing it."""

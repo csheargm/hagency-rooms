@@ -63,7 +63,7 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
     the test process its stdout/stderr only to /dev/null, collects each test's outcome from our pytest plugin
     (`trial_harness_plugin.py`) over a pipe with a per-run token, and prints one HMAC-signed line with the run's
     nonce. Pass only if: exactly one correctly signed line, every expected test reported passed by its exact id in
-    its setup, call and teardown, exactly one session end reported passed and nothing after it, the guard line
+    its setup, call and teardown (each once, in that order), exactly one session end reported passed and nothing after it, the guard line
     first, the expected ids equal to the ids pytest collected (the plugin reports them before any test runs, so a
     manifest that leaves out a case fails; GPT review round 2), `tests/` unchanged by the run, nothing failed,
     skipped, malformed, out of order or left holding the pipe, exit 0. Anything missing, unparseable or contradictory fails. Expected ids are the parsed
@@ -85,7 +85,8 @@ Option C, Phase 1: **Hagency-owned demo repos only**.
     but helpers imported inside a test, data fixtures and anything else read at test time are loaded later, so
     the child can rewrite them before a later test reads them. The harness narrows this: it clears the write bits
     on `tests/` for the run (a plain write fails) and hashes `tests/` before and after (a change left behind, or
-    modes left changed, fails the verdict as `tampered`). The remaining window: same-user code can chmod the files
+    modes left changed, on `tests/` itself or anything in it, fails the verdict as `tampered`, and so does a
+    `tests/` the harness can no longer read afterwards; GPT review round 3). The remaining window: same-user code can chmod the files
     back, change a fixture, and restore both before the run ends, and root ignores the modes; only a separate
     test user would close it (point 2 below). Files outside `tests/` are not covered. That is the owner's choice of how to write the template's tests, not something the worker can
     enforce, and it is left there on purpose: (1) special-casing the tests' inputs still passes, so the AI
