@@ -144,14 +144,25 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   PR to be up to date with its base, `admin_merge` refuses and the room is told a repo admin merges it on GitHub
   (updating the branch first if it is behind). A first fix compared `base...reviewed sha` before merging, but
   the base could still move between that compare and the merge, and GitHub has no server-side "merge only if
-  the base is X" for an admin merge (GPT review), so no client-side check closes it. Cost: on such repos solo
-  review never merges by itself. Merges stay pinned with `--match-head-commit`.
+  the base is X" for an admin merge (GPT review). Cost: on such repos solo review never merges by itself.
+  Merges stay pinned with `--match-head-commit`. This refusal holds for a strict rule the agent *reads*: the
+  PR's target and the branch's policy are read, then the merge runs, and only the head is pinned by GitHub.
+  Round 2 (GPT review) narrows that: right before `gh pr merge --admin` (after the room re-check), the default
+  branch, the PR (base, head, checks) and the branch's rules and classic protection are read again, and a
+  retarget, a moved default branch or a rule tightened meanwhile refuses. **Remaining window, not closed:** a
+  retarget to a strict branch with the same head, or a strict (or any other) rule added, in the few API round
+  trips between that last read and GitHub acting on the merge, is not seen, and `--admin` would skip it. Only
+  a server-enforced merge path (a merge queue, or GitHub checking the base itself) would close it; until then
+  this is an accepted, narrowed race on repos whose admins change rules or retarget PRs while a solo merge runs.
 - **The bypass list is read back after each write.** Rulesets have no ETag or conditional write, so the
   read-modify-write of `bypass_actors` can't be made atomic. Each write is read back: if a concurrent change
   undid ours, it is retried from a fresh read (`BYPASS_TRIES`), then refused plainly. Left: a change by someone
   else that lands between our read and our write (one API round trip) is overwritten and can't be detected.
-  A write that may have landed but couldn't be confirmed (the read back failed, or the PUT timed out rather than
-  being refused with an HTTP 4xx) is reported as `unsure` and @pm records it as added (GPT review: else it
+  A write that may have landed but couldn't be confirmed (the read back failed, or the PUT got no 4xx answer:
+  a timeout, a network error, a 5xx) is reported as `unsure`. "Refused" is decided from GitHub's own status
+  line (`gh api --include`, `solo_bypass_write.http_status`), never from words in an error message; a 408 is
+  not a refusal. A failure to remove the request's temp file never replaces the write's outcome, and one that
+  stops a request before it is sent reports only that ruleset, keeping every other one's result (round 2) and @pm records it as added (GPT review: else it
   stayed on GitHub with no record, a later enable said "already" and switching off had nothing to take out).
   Switching off then takes it out; one that was never there comes back "gone". The ask itself is on disk
   before the task goes out (`solo_jobs`), so an answer lost entirely is named at switch-off (`UNANSWERED`).
@@ -159,6 +170,12 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   (`room_state.binding_lock`, also held by `write_level` and `write_unbound`; GPT review: two locks let a rebind
   land between the switch's read and its write), and the confirmed repo is carried into `record_on`, which
   writes "on" and the repo in one write only while that repo is still bound: a rebind anywhere in between
-  switches nothing on.
+  switches nothing on. Round 2 (GPT review): the question carries the binding *event* it was asked under, not
+  only the repo's name, so A → B → A (a new binding event to the same repo) makes the old 👍 change nothing,
+  for the switch-on question and the bypass question alike; a question saved without one asks again. An off
+  counts every enable that began before it (its 👍 already taken, still reading the room or waiting for the
+  binding lock) as stale: `solo_off` notes the off before its own write, and `write_solo` checks the binding
+  event and that count under the shared lock before writing on. The count lives in @pm's memory: a restart
+  also ends any enable in flight, so nothing is lost with it.
 - **A ruleset answer counts after its owner left the room**, from the very agent it was asked of only
   (`awaited_solo`); before, it was dropped and the bypass it added went unrecorded.

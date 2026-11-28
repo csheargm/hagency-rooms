@@ -200,7 +200,8 @@ class SoloRules(SoloCode):
             return False
         who = sender or next(iter((await room_state.owners_now(self.client, rid))[0]), None)
         question = BYPASS_QUESTION.format(repo=repo)   # the panel's "Waiting for you" card shows it too (GPT review)
-        entry = {"kind": "solo", "repo": repo, "bypass": True, "moderators": True, "items": [{"title": question}]}
+        entry = {"kind": "solo", "repo": repo, "binding": state["binding_id"], "bypass": True, "moderators": True,
+                 "items": [{"title": question}]}      # binding: a 👍 after A → B → A changes nothing (GPT review)
         if who is None or not await self.ask_once(rid, who, self.generation.get(rid, 0), question, entry, False):
             return False                      # unnamed: a 👍 or a reply to it, never a stray "yes" (GPT review)
         err, _ = await self.write_solo(rid, None, repo=repo, asked=repo, for_repo=repo)
@@ -218,7 +219,7 @@ class SoloRules(SoloCode):
             return None                       # unknown: asked anyway (the owner's agent says if nothing needs it)
         return github_setup.approvals([r for r in (rules if isinstance(rules, list) else []) if isinstance(r, dict)]) > 0
 
-    async def bypass_confirmed(self, room: MatrixRoom, sender: str, asked: object) -> str | None:
+    async def bypass_confirmed(self, room: MatrixRoom, sender: str, asked: object, binding: object = None) -> str | None:
         """The 👍 to the bypass question: the room owner's agent is asked, for the very repo the question named,
         while solo review is still on, and only for a joined moderator read now (GPT review: never the cache)."""
         rid = room.room_id
@@ -228,7 +229,8 @@ class SoloRules(SoloCode):
         except room_state.StateUnreadable:
             err = UNREADABLE
         else:
-            err = (NOT_MODERATOR if not mod else BYPASS_MOVED if state["bound"] != asked
+            err = (NOT_MODERATOR if not mod else BYPASS_MOVED if state["bound"] != asked or not binding
+                   or state["binding_id"] != binding
                    else None if solo_review.live(state, asked) else BYPASS_OFF)
         if err:
             await self.say(rid, err)

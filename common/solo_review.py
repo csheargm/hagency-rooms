@@ -72,15 +72,17 @@ def bypass_ok(state: dict, repo: str | None) -> bool:
 
 
 async def read(client: AsyncClient, room_id: str, strict: bool = False) -> dict:
-    """This room's solo review state now, with "bound": the room's repo from the same read. Unreadable: off (fail
+    """This room's solo review state now, with "bound": the room's repo from the same read, and "binding_id": that
+    binding's event id (every rebind is a new event, so A → B → A tells the two A's apart). Unreadable: off (fail
     closed), or with strict, room_state.StateUnreadable (never the base of a write: review)."""
     r = await client.room_get_state(room_id)
     if not isinstance(r, RoomGetStateResponse):
         if strict:
             raise room_state.StateUnreadable(f"couldn't read {room_id}'s state: {r}")
-        return {**content(False), "bound": None}
+        return {**content(False), "bound": None, "binding_id": None}
     pm = room_state.pm_id(client)
-    return {**state_in(r.events, pm), "bound": room_state.repo_in(room_state.binding_in(r.events, pm))}
+    return {**state_in(r.events, pm), "bound": room_state.repo_in(room_state.binding_in(r.events, pm)),
+            "binding_id": (room_state.binding_event(r.events, pm) or {}).get("event_id")}
 
 
 async def enabled(client: AsyncClient, room_id: str) -> bool:

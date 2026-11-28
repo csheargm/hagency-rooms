@@ -83,7 +83,11 @@ def linkify(text: str, repo: str | None = None) -> str:
 
 
 class GitHubError(RuntimeError):
-    pass
+    """stdout: what gh printed before it failed; with `gh api --include` its first line is the response's own
+    status line, which tells a request GitHub refused from one that may have landed (solo_bypass_write)."""
+    def __init__(self, message: str, stdout: str = ""):
+        super().__init__(message)
+        self.stdout = stdout
 
 
 # Live test 2026-11-23: a newcomer's agent failed with "(.gh/<agent>/ not signed in)", which said nothing
@@ -131,7 +135,7 @@ async def run(args: list[str], agent: str | None = None, cwd: Path | None = None
         raise GitHubError(f"{argv[0]} {args[0]} timed out") from e
     if proc.returncode != 0:
         msg = (err.decode(errors="replace").strip() or out.decode(errors="replace").strip())[-300:]
-        raise GitHubError(f"{Path(argv[0]).name} {' '.join(args[:2])} failed: {msg}")
+        raise GitHubError(f"{Path(argv[0]).name} {' '.join(args[:2])} failed: {msg}", out.decode(errors="replace"))
     return out.decode(errors="replace")
 
 

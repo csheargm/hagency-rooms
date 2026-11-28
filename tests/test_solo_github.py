@@ -3,12 +3,13 @@ the review rule's bypass for repo admins is added without touching anything else
 taken out, a solo verdict is a comment, and an admin merge never skips a red check or a rule beyond the review.
 Run: .venv/bin/python -m unittest tests.test_solo_github"""
 import asyncio
+import contextlib
 import json
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from adapters.agents import solo_github, tasks
+from adapters.agents import solo_bypass_write, solo_github, tasks
 from common import github, solo_review
 
 REPO = "o/r"
@@ -61,7 +62,13 @@ class FakeGitHub:
         return ""
 
     def patch(self):
-        return mock.patch.multiple(solo_github, run_json=self.run_json, run=self.run)
+        return patch_gh(run_json=self.run_json, run=self.run)
+
+
+@contextlib.contextmanager
+def patch_gh(**fakes):                        # run_json and run, in both modules that call gh
+    with mock.patch.multiple(solo_github, **fakes), mock.patch.multiple(solo_bypass_write, **fakes):
+        yield
 
 
 class Ruleset(unittest.TestCase):
@@ -96,8 +103,8 @@ class Ruleset(unittest.TestCase):
         gh = FakeGitHub()
 
         async def refused(args, agent=None, **kw):
-            raise solo_github.GitHubError("HTTP 403: Resource not accessible")
-        with mock.patch.multiple(solo_github, run_json=gh.run_json, run=refused):
+            raise solo_github.GitHubError("gh: Resource not accessible (HTTP 403)", "HTTP/2.0 403 Forbidden\n")
+        with patch_gh(run_json=gh.run_json, run=refused):
             with self.assertRaisesRegex(ValueError, "repo's admin.*403"):
                 asyncio.run(solo_github.ruleset("cx-agent", "codex", None, {"repo": REPO, "on": True}))
 
@@ -208,9 +215,9 @@ class AdminMerge(unittest.TestCase):
 
         async def run_json(args, agent=None):
             if args[:2] == ["pr", "view"]:
-                return {**pr, "statusCheckRollup": next(states)}
+                return {**pr, "statusCheckRollup": next(states, GREEN)}
             return await FakeGitHub.run_json(gh, args, agent)
-        with mock.patch.multiple(solo_github, run_json=run_json, run=gh.run), \
+        with patch_gh(run_json=run_json, run=gh.run), \
                 mock.patch.object(solo_github.asyncio, "sleep", mock.AsyncMock()):
             asyncio.run(solo_github.admin_merge("cx-agent", REPO, 7, 9, "abc"))
         self.assertIn("--admin", gh.ran[-1])

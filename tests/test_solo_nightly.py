@@ -4,11 +4,12 @@ switches solo review on for a repo the room was rebound away from while it was w
 from the agent asked still counts after its owner left the room.
 Run: .venv/bin/python -m unittest tests.test_solo_nightly"""
 import asyncio
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from adapters.agents import solo_github
+from adapters.agents import solo_bypass_write, solo_github
 from common import github, intents, solo_review
 from tests.test_solo_github import GREEN, OTHER, REPO, FakeGitHub
 from tests import test_solo_late_answer as late   # the module, so its own tests aren't collected here again
@@ -95,10 +96,11 @@ class ConcurrentBypass(unittest.TestCase):
 
 
 class LostReadBack(FakeGitHub):
-    """The PUT lands, then reading the ruleset back fails (or the PUT itself times out after GitHub took it)."""
-    def __init__(self, put_error=None, **kw):
+    """The PUT lands, then reading the ruleset back fails (or the PUT itself fails after GitHub took it). A
+    status line (gh api --include) is GitHub's own answer: a 4xx is refused before anything is written."""
+    def __init__(self, put_error=None, status_line="", **kw):
         super().__init__(**kw)
-        self.put_error, self.wrote = put_error, False
+        self.put_error, self.status_line, self.wrote = put_error, status_line, False
 
     async def run_json(self, args, agent=None):
         if self.wrote and args[1].startswith(f"repos/{REPO}/rulesets/"):
@@ -106,10 +108,14 @@ class LostReadBack(FakeGitHub):
         return await super().run_json(args, agent)
 
     async def run(self, args, agent=None, **kw):
+        put = args[:3] == ["api", "-X", "PUT"]
+        if put and self.status_line.startswith("HTTP/2.0 4"):
+            self.ran.append(args)             # refused: GitHub wrote nothing
+            raise solo_github.GitHubError(self.put_error, self.status_line)
         out = await super().run(args, agent, **kw)
-        self.wrote = self.wrote or args[:3] == ["api", "-X", "PUT"]
-        if self.put_error and args[:3] == ["api", "-X", "PUT"]:
-            raise solo_github.GitHubError(self.put_error)
+        self.wrote = self.wrote or put
+        if self.put_error and put:
+            raise solo_github.GitHubError(self.put_error, self.status_line)
         return out
 
 
@@ -119,20 +125,60 @@ class UnconfirmedBypass(unittest.TestCase):
         with gh.patch():
             return asyncio.run(solo_github.ruleset("cx-agent", "codex", None, {"repo": REPO, "on": on, "rulesets": ids}))
 
-    def test_a_failed_read_back_or_a_timed_out_write_is_reported_as_unsure(self):
-        for gh in (LostReadBack(bypass=[OTHER]), LostReadBack(put_error="gh api timed out", bypass=[OTHER])):
+    def test_a_failed_read_back_or_a_write_without_a_4xx_is_reported_as_unsure(self):
+        """GPT review round 2: words like "HTTP 4" in a message never decide it; a 5xx may have landed too."""
+        for gh in (LostReadBack(bypass=[OTHER]), LostReadBack(put_error="gh api timed out", bypass=[OTHER]),
+                   LostReadBack(put_error="gh: proxy said HTTP 404 page", bypass=[OTHER]),
+                   LostReadBack(put_error="gh: Bad gateway (HTTP 502)", status_line="HTTP/2.0 502 Bad Gateway\n",
+                                bypass=[OTHER])):
             with self.subTest(put_error=gh.put_error):
                 out = self.go(gh)
                 self.assertEqual((out["changed"], out[solo_review.UNSURE]), ([], [42]))
                 self.assertIn("couldn't confirm", out["error"])
 
-    def test_a_write_github_refused_is_not_unsure(self):
+    def test_a_write_github_refused_is_not_unsure_and_changed_nothing(self):
+        gh = LostReadBack(put_error="gh: Resource not accessible (HTTP 403)", status_line="HTTP/2.0 403 Forbidden\n",
+                          bypass=[OTHER])
         with self.assertRaisesRegex(ValueError, "must be the repo's admin"):
-            self.go(LostReadBack(put_error="gh: Resource not accessible (HTTP 403)", bypass=[OTHER]))
+            self.go(gh)
+        self.assertEqual((gh.puts, gh.rulesets[42]["bypass_actors"]), ([], [OTHER]))
 
     def test_an_unconfirmed_removal_raises_and_stays_on_record(self):
         with self.assertRaisesRegex(ValueError, "connection reset"):   # nothing reported changed: still recorded
             self.go(LostReadBack(bypass=[OTHER, solo_review.ADMIN_BYPASS]), on=False, ids=[42])
+
+
+TWO = {"type": "pull_request", "ruleset_id": 43, "ruleset_source_type": "Repository"}
+
+
+class TempFileTrouble(unittest.TestCase):
+    """GPT review round 2: an OSError removing the request's temp file escaped the per-ruleset handler, so a
+    bypass that landed (and every earlier ruleset's result) was lost."""
+    def go(self, gh):
+        with gh.patch():
+            return asyncio.run(solo_github.ruleset("cx-agent", "codex", None, {"repo": REPO, "on": True}))
+
+    def test_a_cleanup_error_never_discards_what_was_written(self):
+        left, real = [], os.unlink
+
+        def stuck(path):
+            left.append(path)
+            raise PermissionError(path)
+        self.addCleanup(lambda: [real(p) for p in left if os.path.exists(p)])
+        gh = FakeGitHub(bypass=[OTHER], extra_rules=[TWO])
+        with mock.patch.object(solo_bypass_write.os, "unlink", stuck):
+            out = self.go(gh)
+        self.assertEqual((out["changed"], "error" in out, len(left)), ([42, 43], False, 2))
+
+    def test_a_request_that_couldnt_be_prepared_keeps_the_earlier_results(self):
+        real = solo_bypass_write.tempfile.NamedTemporaryFile
+        calls = iter([real, mock.Mock(side_effect=OSError("disk full"))])
+        gh = FakeGitHub(bypass=[OTHER], extra_rules=[TWO])
+        with mock.patch.object(solo_bypass_write.tempfile, "NamedTemporaryFile",
+                               lambda *a, **kw: next(calls)(*a, **kw)):
+            out = self.go(gh)
+        self.assertEqual((out["changed"], out[solo_review.UNSURE]), ([42], []))
+        self.assertIn("nothing was sent", out["error"])
 
 
 class UnsureRecorded(Base):
@@ -148,10 +194,15 @@ class UnsureRecorded(Base):
 
 
 class RebindWhileWritten(Base):
+    def confirm(self):
+        """The 👍 to the question asked under the room's binding now (its repo and binding event)."""
+        return self.lp.solo_confirmed(self.room, CX, REPO, binding=self.lp.client.events[github.LEVEL_EVENT]["event_id"])
+
     def test_a_rebind_between_the_read_and_the_write_switches_nothing_on(self):
+        confirm = self.confirm()
         self.lp.client.bind("o/other")        # the room's repo now; the read just before still said REPO
         with mock.patch("common.room_state.repo_of", mock.AsyncMock(return_value=REPO)):
-            err = self.run_(self.lp.solo_confirmed(self.room, CX, REPO))
+            err = self.run_(confirm)
         self.assertFalse(self.recorded()["on"])
         self.assertIn("repo changed since I asked", err)
 
@@ -175,7 +226,7 @@ class RebindWhileWritten(Base):
 
         async def go():
             with mock.patch("common.solo_review.read", read_then_rebind):
-                err = await self.lp.solo_confirmed(self.room, CX, REPO)
+                err = await self.confirm()
                 await self.rebind
             return err
         self.assertIsNone(self.run_(go()))
@@ -189,7 +240,7 @@ class RebindWhileWritten(Base):
             self.lp.client.bind("o/other")
             return False
         self.lp.drop_other_repo = rebind
-        err = self.run_(self.lp.solo_confirmed(self.room, CX, REPO))
+        err = self.run_(self.confirm())
         self.assertIn("repo changed since I asked", err)
         self.assertFalse(self.recorded()["on"])
 
