@@ -15,6 +15,10 @@ review rule as a repo admin (`gh pr merge --admin`).
 import asyncio
 import urllib.parse
 
+from aiohttp import ClientError
+from nio import LocalProtocolError
+
+from adapters.agents import solo_protection_shape
 from adapters.agents.solo_bypass_write import NOT_FOUND, Unsure, read_actors, response_of, write_checked
 from common import github
 from common.github import GitHubError, run, run_json
@@ -85,11 +89,24 @@ async def _change_one(agent: str, repo: str, rid: int, on: bool, still=None) -> 
             raise ValueError(f"the ruleset \"{name}\" on {repo} also requires {', '.join(more)}, which a "
                              "bypass would skip too. Put the review rule in a ruleset of its own, then switch solo review "
                              "off and on again")
-        if on and callable(still) and not await still():
+        if on and not await _room_allows(still):
             raise ValueError(ADD_STOPPED.format(name=name))
         if await write_checked(agent, repo, rid, name, actors, on):
             return "changed"                  # ours holds; a later change by someone else is theirs and stays
     raise ValueError(RACED.format(name=name, repo=repo, n=BYPASS_TRIES))
+
+
+MATRIX_ERRORS = (OSError, asyncio.TimeoutError, ClientError, LocalProtocolError)
+ROOM_UNREAD = "couldn't read the room right before the change ({why}), so I changed nothing more"
+
+
+async def _room_allows(still) -> bool:
+    """still() (None: True), with a Matrix read error turned into ValueError (GPT review round 5): ruleset() then
+    refuses just this ruleset, and the ones already changed are still reported, so @pm can take them out again."""
+    try:
+        return not callable(still) or await still()
+    except MATRIX_ERRORS as e:
+        raise ValueError(ROOM_UNREAD.format(why=str(e)[:120] or type(e).__name__)) from e
 
 
 async def ruleset(agent: str, backend: str, base, task: dict) -> dict:
@@ -171,7 +188,8 @@ CLASSIC_EXTRA = {"required_signatures": "signed commits", "required_conversation
 async def classic_protection(agent: str, repo: str, branch: str) -> dict:
     """The branch's classic protection ({} when it has none), from ONE response's status and body (GPT review round
     4): none only on GitHub's 404 saying NOT_PROTECTED; any other 404 (one hiding what this credential can't see), a
-    200 that isn't an object, or no response: ValueError, and a person merges."""
+    200 that isn't a real protection object (round 5: `{}`, a message, `checks: [null]`; solo_protection_shape), or
+    no response: ValueError, and a person merges."""
     path = f"repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"
     try:
         status, body = response_of(await run(["api", path, "--include"], agent))
@@ -182,7 +200,7 @@ async def classic_protection(agent: str, repo: str, branch: str) -> dict:
         raise ValueError(f"couldn't read {repo}'s branch protection, so a person merges ({str(e)[:120]})") from e
     if status != OK or not isinstance(body, dict):
         raise ValueError(f"couldn't read {repo}'s branch protection (HTTP {status}), so a person merges")
-    return body
+    return solo_protection_shape.checked(repo, body)
 
 
 def classic_checks(repo: str, prot: dict) -> list[str]:
@@ -247,7 +265,7 @@ async def _gate(agent: str, repo: str, pr: int, sha: str, branch: str, info: dic
 
 async def _room_still(still) -> None:
     """still: the agent adapter's one-read check of the room (solo_review.still_allowed); False: no merge."""
-    if callable(still) and not await still():
+    if not await _room_allows(still):
         raise ValueError(ROOM_STOPPED)
 
 

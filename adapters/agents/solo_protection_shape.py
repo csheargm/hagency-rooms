@@ -1,0 +1,53 @@
+"""The shape of GitHub's classic branch protection object, checked before an admin merge trusts it (GPT review round
+5): HTTP 200 with `{}`, `{"message": ...}` or a nested field of the wrong type (`"checks": [null]`) once read as
+"nothing required", so --admin could skip a check. Only GitHub's "Branch not protected" 404 means none
+(solo_github.classic_protection); a 200 must look like a real protection object, or a person merges.
+Schema: https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection"""
+
+# The {"enabled": bool} flags GitHub returns; solo_github.CLASSIC_EXTRA reads some of them.
+FLAGS = ("enforce_admins", "required_linear_history", "allow_force_pushes", "allow_deletions", "block_creations",
+         "required_conversation_resolution", "lock_branch", "allow_fork_syncing", "required_signatures")
+MALFORMED = "{repo}'s branch protection came back malformed ({why}), so a person merges"
+
+
+def _check_entry(c: object) -> bool:
+    """One entry of required_status_checks.checks: {"context": str, "app_id": int or null}."""
+    return (isinstance(c, dict) and isinstance(c.get("context"), str)
+            and (c.get("app_id") is None or type(c.get("app_id")) is int))
+
+
+def _status_checks_problem(req: object) -> str | None:
+    if not isinstance(req, dict):
+        return "required_status_checks isn't an object"
+    contexts, checks = req.get("contexts", []), req.get("checks", [])
+    if not isinstance(contexts, list) or not all(isinstance(c, str) for c in contexts):
+        return "required_status_checks.contexts isn't a list of names"
+    if not isinstance(checks, list) or not all(_check_entry(c) for c in checks):
+        return "required_status_checks.checks isn't a list of checks"
+    if "strict" in req and not isinstance(req["strict"], bool):
+        return "required_status_checks.strict isn't true or false"
+    return None
+
+
+def problem(prot: object) -> str | None:
+    """What is wrong with a 200 body for classic protection, or None when it has the shape the merge gate reads."""
+    if not isinstance(prot, dict) or not isinstance(prot.get("url"), str):
+        return "no protection url"
+    if "required_status_checks" in prot and (why := _status_checks_problem(prot["required_status_checks"])):
+        return why
+    for key in FLAGS:
+        if key in prot and not (isinstance(prot[key], dict) and isinstance(prot[key].get("enabled"), bool)):
+            return f"{key} isn't an enabled flag"
+    reviews = prot.get("required_pull_request_reviews", {})
+    if not isinstance(reviews, dict) or not isinstance(reviews.get("require_code_owner_reviews", False), bool):
+        return "required_pull_request_reviews isn't an object"
+    if prot.get("restrictions") is not None and not isinstance(prot["restrictions"], dict):
+        return "restrictions isn't an object"
+    return None
+
+
+def checked(repo: str, prot: object) -> dict:
+    """prot when it is a real protection object; else ValueError, and a person merges."""
+    if why := problem(prot):
+        raise ValueError(MALFORMED.format(repo=repo, why=why))
+    return prot

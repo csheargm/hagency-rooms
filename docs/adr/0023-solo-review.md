@@ -135,7 +135,12 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   `code_report.SOLO_FIXED`, a time just before the round-4 commit, so code without the round-3/4 agent-side checks
   (the binding and switch-event check, the Matrix read after the final GitHub gate, a removal kept on a bare 404,
   classic protection from one response) is held; like every gate here it is by commit time, not ancestry (above),
-  so it holds back honest older official code only. Another person's agent that is in
+  so it holds back honest older official code only. Round 5 (GPT review): "just before the round-4 commit" let
+  two later commits on the same branch (the trial pool and harness fixes, made after that time but without the
+  solo fixes) through, so `SOLO_FIXED` is now the round-5 commit's own time, taken right before it: every earlier
+  commit on the branch is held (tests check both of those commits). Commit time still orders branches that run in
+  parallel only roughly: a branch committed later that lacks these fixes would pass. A capability the fixed code
+  reports itself would close that; it isn't built. Another person's agent that is in
   the room but offline is waited for, never replaced by the builder's sibling, and a sibling's verdict doesn't
   count while one is here.
 - Readiness ("Check readiness"), the panel's Mode card and the pinned status read the same state, so a room
@@ -178,7 +183,12 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   really is gone but whose listing can't be read stays on record, and each switch-off names it again until a
   person checks it. Classic branch protection likewise counts as absent only on a 404 whose body says GitHub's
   "Branch not protected", read with its status from one `gh api --include` response; an access-masked 404, a 200
-  whose body isn't an object, or no response leaves the merge to a person (round 4). The ask itself is on disk
+  whose body isn't an object, or no response leaves the merge to a person (round 4). Round 5 (GPT review): a 200
+  must also look like a real protection object (`solo_protection_shape`): a `url`, and the fields the merge gate
+  reads of the right type (`required_status_checks` an object whose `contexts` are names and whose `checks` each
+  name a `context`, every enabled flag an `{"enabled": bool}`); `{}`, a `{"message": ...}` or `checks: [null]`
+  once read as "nothing required", and now leave the merge to a person. This checks shape, not truth: a
+  well-formed object that leaves a rule out is still believed. The ask itself is on disk
   before the task goes out (`solo_jobs`), so an answer lost entirely is named at switch-off (`UNANSWERED`).
 - **A 👍 binds to the repo it was asked for.** The switch is written under the same lock as the room's binding
   (`room_state.binding_lock`, also held by `write_level` and `write_unbound`; GPT review: two locks let a rebind
@@ -200,6 +210,9 @@ anyone can switch it off at once; the GitHub consent stays tied to the room's re
   out is a new switch event, so the old 👍 changes nothing (a new 👍 is asked). Any other write of the switch in
   that time refuses the add as well (fail closed; the room is told a new 👍 is needed). Left: a change after the
   agent's last snapshot and before GitHub acts on the write (one Matrix read plus the PUT) is not seen; what the
-  agent added is still recorded or named by @pm (`on_solo_result`).
+  agent added is still recorded or named by @pm (`on_solo_result`). Round 5 (GPT review): a Matrix read error
+  during that snapshot (`OSError`, a timeout, aiohttp's or nio's errors) refuses only that ruleset; before, it
+  escaped the whole task, and the result lost the ids of rulesets already changed, so switching off had nothing
+  to take out.
 - **A ruleset answer counts after its owner left the room**, from the very agent it was asked of only
   (`awaited_solo`); before, it was dropped and the bypass it added went unrecorded.

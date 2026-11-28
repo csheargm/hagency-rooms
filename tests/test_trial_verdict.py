@@ -142,7 +142,8 @@ class RealHarness(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PYTHONPATH": ""}):
             out = subprocess.run(["bash", "-c", run.command(cmd, 60)], cwd=folder, capture_output=True, text=True, timeout=120)
         self.assertFalse((folder / run.key_file).exists())            # the key is gone before the tests run
-        return tv.judge(tv.parse(out.stdout, run), run.expected, need_guard=sys.platform.startswith("linux"))
+        self.verdict = tv.parse(out.stdout, run)                        # the signed verdict itself (None: none came out)
+        return tv.judge(self.verdict, run.expected, need_guard=sys.platform.startswith("linux"))
 
     def test_a_real_fix_passes_and_a_broken_one_fails(self):
         self.assertIsNone(self.judge(kit.FIXED))
@@ -216,6 +217,7 @@ class RealHarness(unittest.TestCase):
                              "    assert out.stdout.strip() == '5'\n")}
         locked = "import os\nos.chmod('tests', 0o444)\n" + kit.FIXED
         self.assertEqual(self.judge(locked, tests), "tests_failed")
+        self.assertIs(self.verdict["tampered"], True)   # GPT round 5: tampered, not an ordinary failing test
         self.assertTrue(os.access(self.folder / "tests", os.W_OK | os.X_OK))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the /proc boundary is Linux's (the sandbox's)")
