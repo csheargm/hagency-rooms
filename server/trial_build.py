@@ -225,7 +225,7 @@ async def read_repo(d: Deps, job_id: str, github_id: int) -> tuple[str, tuple, d
             d.pool.emptied(repo)                  # no seeded issue (nightly review): skipped a while (released
             d.pool_seen, found_empty = None, True   # unless it holds a PR); the next heartbeat no longer counts it
         except trial_github.github.GitHubError:
-            d.pool.unreadable(repo)               # released unless it holds a PR (GPT review rounds 1, 3)
+            d.pool.emptied(repo)                  # as above, so the next build tries another (GPT review rounds 1, 3, 4)
             d.pool_seen = None
             raise
     raise Failed("no_issue")

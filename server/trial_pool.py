@@ -18,7 +18,7 @@ from common.saved_dict import SavedDict
 log = logging.getLogger("trial-build")
 
 IDLE_S = 3600                        # a lease with no PR: well past any build's 15 minutes (GPT review)
-EMPTY_RECHECK_S = 900                # a repo found with no seeded issue is passed over this long (GPT review)
+EMPTY_RECHECK_S = 900                # a repo with no seeded issue, or a failed read, is passed over this long
 
 
 class NoRepoFree(RuntimeError):
@@ -126,25 +126,17 @@ class Pool:
             self.state[repo] = {**e, "since": 0.0}
 
     def has_work(self, repo: str) -> bool:
-        """Not set aside (no seeded issue, or unreadable with a PR) in the last EMPTY_RECHECK_S."""
+        """Not set aside (no seeded issue, or a failed read) in the last EMPTY_RECHECK_S."""
         return repo not in self.empty or self.clock() - self.empty[repo] >= EMPTY_RECHECK_S
 
     def emptied(self, repo: str) -> None:
-        """`repo` has no seeded issue: passed over by leases and the heartbeat for a while, so one empty repo never
-        starves the rest of the pool (GPT review: the next request leased it again). Released only when its lease
-        opened no PR: one that did keeps it, since recycling would close a PR the visitor may still have open
-        (GPT review); ended() frees it once those PRs are closed."""
+        """`repo` has no seeded issue, or GitHub refused a read of it during a build: passed over by leases and the
+        heartbeat for a while, so one such repo never starves the rest of the pool (GPT review: the next request
+        leased it again; round 4: a read that kept failing did too, while a healthy repo sat idle). Released only
+        when its lease opened no PR: one that did keeps it, since recycling would close a PR the visitor may still
+        have open (GPT review rounds 1, 3); ended() frees it once those PRs are closed."""
         self.empty[repo] = self.clock()
         if not self.entry(repo).get("prs"):
-            self.release(repo)
-
-    def unreadable(self, repo: str) -> None:
-        """GitHub refused a read of `repo` during a build. A lease that opened no PR is released, so the next try
-        leases another; one holding a PR is kept, never zeroed, since a recycle would close a PR the visitor may
-        still have open (GPT review round 3), and only passed over a while so their retry goes elsewhere."""
-        if self.entry(repo).get("prs"):
-            self.empty[repo] = self.clock()
-        else:
             self.release(repo)
 
     def opened(self, repo: str, number: int) -> None:
